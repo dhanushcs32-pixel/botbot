@@ -1588,7 +1588,10 @@ def _prepare_prompt_sync(session_id: str, prompt_message: str, measure_tokens=No
                 explicit_personal = True
         except Exception:
             pass
-        context_lookup_attempted = bool(ret_cfg.get("need_personal_chats") or explicit_personal)
+        # Never let Pass 1 pull unsolicited personal chats on normal conversation
+        context_lookup_attempted = bool(
+            explicit_personal or (ret_cfg.get("need_personal_chats") and signals.get("needs_retrieval"))
+        )
         if context_lookup_attempted:
             personal_context = search_personal_data(
                 personal_q or prompt_message,
@@ -2549,6 +2552,10 @@ async def chat_cot(payload: CotRequest, request: Request,
     # SAME scrub pipeline as /chat (emoji removal, AI-tell phrases,
     # structure rules, semantic style strip).
     reply = await asyncio.to_thread(scrub_reply, reply, session_id=session_id, mode=prep["mode"], is_crisis=prep.get("is_crisis", False))
+
+    # Persist live CoT turns so multi-turn CoT chat has continuity (replays stay stateless)
+    if not payload.replay:
+        await asyncio.to_thread(save_turn, session_id, message, reply, prep["mode"])
 
     return {
         "mode": prep["mode"],

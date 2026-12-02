@@ -90,8 +90,13 @@ def analyze_tone(message: str, signals: Optional[Dict[str, Any]] = None) -> Dict
     # 1. Distress flag check
     has_distress_trigger = any(trig in msg_lower for trig in DISTRESS_TRIGGERS) and not is_de_escalation
 
-    # 2. Venting score
-    vent_matches = sum(1 for w in words if w in VENTING_LEXICON) if not is_de_escalation else 0
+    # 2. Venting score (match both single tokens and multi-word/apostrophe phrases)
+    if is_de_escalation:
+        vent_matches = 0
+    else:
+        vent_matches = sum(1 for w in words if w in VENTING_LEXICON) + sum(
+            1 for phrase in VENTING_LEXICON if (" " in phrase or "'" in phrase) and phrase in msg_lower
+        )
     vent_score = 0.0
     if not is_de_escalation:
         if vent_matches > 0:
@@ -109,8 +114,10 @@ def analyze_tone(message: str, signals: Optional[Dict[str, Any]] = None) -> Dict
     if distress_flag:
         vent_score = max(vent_score, 0.85)
 
-    # 3. Joking score
-    joke_matches = sum(1 for w in words if w in JOKING_LEXICON)
+    # 3. Joking score (match both single tokens and multi-word/apostrophe phrases)
+    joke_matches = sum(1 for w in words if w in JOKING_LEXICON) + sum(
+        1 for phrase in JOKING_LEXICON if (" " in phrase or "'" in phrase) and phrase in msg_lower
+    )
     joke_emojis = len(re.findall(r"[💀😂😭🤣]", msg))
     joke_score = 0.0
     if joke_matches > 0:

@@ -734,6 +734,11 @@ async def chat(payload: ChatRequest):
             if prefill:
                 prompt = prompt + f"{prefill} "
 
+    cot_prefixed = False
+    if is_cot_request and not prefill:
+        prompt = prompt + "<reasoning>\n"
+        cot_prefixed = True
+
     target_pipe = pipe
     target_device = "NPU"
     target_lock = npu_lock
@@ -754,7 +759,13 @@ async def chat(payload: ChatRequest):
         loop = asyncio.get_event_loop()
         try:
             reply = await loop.run_in_executor(None, run_inference, target_pipe, prompt, config)
-            if not is_cot_request:
+            if cot_prefixed:
+                for tag in ("<turn|>", "<|turn>", "<eos>", "<bos>"):
+                    reply = reply.replace(tag, "")
+                reply = reply.strip()
+                if not reply.startswith("<reasoning>"):
+                    reply = "<reasoning>\n" + reply
+            elif not is_cot_request:
                 reply = _clean_reply_text(reply)
             if prefill:
                 clean_text = reply.strip()

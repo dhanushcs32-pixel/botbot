@@ -1,7 +1,7 @@
 @echo off
 title BotBot Secure Vault Launcher (CoT)
-cd /d C:\botbot
+cd /d "%~dp0"
 echo [VAULT] Starting BotBot (CoT) with secure personal_data vault...
-echo [INFO] CoT diagnostic UI: C:\botbot\chat-cot.html
-powershell -ExecutionPolicy Bypass -File "C:\botbot\vault.ps1" run-bot
+echo [INFO] CoT diagnostic UI: %~dp0chat-cot.html
+powershell -ExecutionPolicy Bypass -File "%~dp0vault.ps1" run-bot
 pause

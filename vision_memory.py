@@ -194,7 +194,7 @@ class VisionMemoryManager:
         if not faces:
             return []
 
-        with sqlite3.connect(self.db_path) as conn:
+        with sqlite3.connect(self.db_path, timeout=5.0) as conn:
             rows = conn.execute("SELECT person_name, embedding_json FROM known_faces").fetchall()
 
         if not rows:
@@ -277,7 +277,7 @@ class VisionMemoryManager:
         else:
             crop_path = None
 
-        with sqlite3.connect(self.db_path) as conn:
+        with sqlite3.connect(self.db_path, timeout=5.0) as conn:
             conn.execute(
                 """
                 INSERT INTO known_faces (person_name, embedding_json, crop_path, source_image_path)
@@ -327,15 +327,22 @@ class VisionMemoryManager:
         # Handle face tagging if intent detected
         tagged_note = ""
         if tag_name:
-            tagged = self.tag_face(tag_name, img_bgr, source_image_path=str(save_img_path))
-            if tagged:
-                tagged_note = f"Tagged & saved face for: {tag_name}."
+            try:
+                tagged = self.tag_face(tag_name, img_bgr, source_image_path=str(save_img_path))
+                if tagged:
+                    tagged_note = f"Tagged & saved face for: {tag_name}."
+            except Exception as e:
+                print(f"[vision] Face tagging skipped due to error: {e}")
 
         # Recognize all faces in the photo
-        recognized_people = self.recognize_faces(img_bgr)
-        if recognized_people:
-            people_str = ", ".join(recognized_people)
-        else:
+        try:
+            recognized_people = self.recognize_faces(img_bgr)
+            if recognized_people:
+                people_str = ", ".join(recognized_people)
+            else:
+                people_str = "none"
+        except Exception as e:
+            print(f"[vision] Face recognition skipped due to error: {e}")
             people_str = "none"
 
         # Run Cactus Mirage scene/object/text description
@@ -405,7 +412,7 @@ class VisionMemoryManager:
 
         # Log to saved_images table in SQLite
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with sqlite3.connect(self.db_path, timeout=5.0) as conn:
                 conn.execute(
                     """
                     INSERT INTO saved_images (session_id, image_path, tagged_people, scene_summary)

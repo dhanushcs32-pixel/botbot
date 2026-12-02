@@ -347,7 +347,7 @@ def decode_app_attachment(attachment: dict, user_message: str = "", session_id: 
     """
     name = attachment.get("name") or "attachment"
     att_type = attachment.get("type")
-    raw = attachment.get("base64") or ""
+    raw = attachment.get("base64") or attachment.get("data") or ""
 
     # If raw is a data URL (e.g. "data:text/plain;base64,..." or "data:image/png;base64,...")
     if isinstance(raw, str) and (raw.startswith("data:") or "," in raw):
