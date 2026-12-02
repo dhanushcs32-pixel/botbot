@@ -347,7 +347,8 @@ def scrub_reply(text: str, session_id: str = "", mode: str = "", is_crisis: bool
 
     # 1. Strip raw model control tags: <think>...</think>, <|im_end|>, <|endoftext|>, <|im_start|>
     text = re.sub(r'(?s)<think>.*?</think>', '', text)
-    text = re.sub(r'<\|im_end\|>|<\|endoftext\|>|<\|im_start\|>', '', text)
+    text = re.sub(r'(?s)<\|thought>.*?<thought\|>', '', text)
+    text = re.sub(r'<\|im_end\|>|<\|endoftext\|>|<\|im_start\|>|<turn\|>|<\|turn>|<eos>|<bos>', '', text)
 
     # 1b. Strip accidental timestamp/time-note/plan leaks
     text = re.sub(r'(?i)\s*\[now:[^\]]*\]', '', text)
@@ -2040,10 +2041,11 @@ async def generate_reply(session_id: str, prompt_message: str, history_message: 
                     num_predict=180,
                     options={
                         "num_predict": 180,
-                        "temperature": 0.15,
+                        "temperature": 0.0,
                         "top_p": 0.85,
                         "repeat_penalty": 1.05,
                         "repetition_penalty": 1.05,
+                        "conversational_mode": False,
                     },
                 )
                 strategy_brief = parse_strategy_json(
@@ -2080,8 +2082,13 @@ async def generate_reply(session_id: str, prompt_message: str, history_message: 
         depth = "medium"
 
     # Named sampling profile based on mode, user turn length, and positive time cues (Phase 2 & 3)
-    profile = get_sampling_profile(mode, prompt_message, time_bucket=t_bucket, gap_sec=g_sec, depth=depth)
-    if mode in ("guidance", "coding") and profile.get("num_predict", 160) < 320:
+    from rag import SIGNOFF_REGEX
+    is_signoff = bool(SIGNOFF_REGEX.search(prompt_message or ""))
+    effective_depth = "brief" if is_signoff else depth
+    profile = get_sampling_profile(mode, prompt_message, time_bucket=t_bucket, gap_sec=g_sec, depth=effective_depth)
+    if is_signoff:
+        profile["num_predict"] = min(profile.get("num_predict", 64), 64)
+    elif mode == "coding" and profile.get("num_predict", 160) < 320:
         profile["num_predict"] = 320
 
     # Fix 1: Let the model write its own opener by default (no pre-fill on first attempt).
@@ -2437,6 +2444,8 @@ def _parse_cot_output(raw: str):
     # Allow <think>...</think> to map cleanly to <reasoning>...</reasoning>
     if "<think>" in raw and "<reasoning>" not in raw:
         raw = raw.replace("<think>", "<reasoning>", 1).replace("</think>", "</reasoning>", 1)
+    if "<|thought>" in raw and "<reasoning>" not in raw:
+        raw = raw.replace("<|thought>", "<reasoning>", 1).replace("<thought|>", "</reasoning>", 1)
 
     r_open = raw.find("<reasoning>")
     r_close = raw.find("</reasoning>")

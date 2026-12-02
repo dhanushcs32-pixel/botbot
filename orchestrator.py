@@ -75,7 +75,7 @@ RULES:
 - Never recommend confrontational, rude, or accusatory replies, and never recommend generic therapy clichés.
 - If Dhanush expresses confusion about or pushes back on an earlier reply, choose "direct_answer" or "ground_and_clarify" and direct the companion to drop the confusing thread plainly, own the slip casually, and ask what he actually wants to talk about — never double down on metaphors or vague comfort.
 - Retrieval is STRICTLY ON-DEMAND (leave query fields "" unless truly needed):
-  * "therapy_q": short psychology search terms ONLY if coping/grounding/reframing concepts from a therapy book will concretely help; else "".
+  * "therapy_q": short psychology search terms ONLY for acute panic, grief, or emotional crisis — NEVER for practical frustration, rivalry, career/job stress, or normal venting; else "".
   * "person" & "chat_q": set ONLY if Dhanush explicitly asks about or refers to a past conversation/note with someone; else "".
   * "session_q": set ONLY if Dhanush explicitly refers to an earlier conversation with you; else "".
 
@@ -117,7 +117,7 @@ def build_strategist_messages(
             parts.append("Recent turns:\n" + "\n".join(hist_lines))
 
     parts.append(f"Latest message: {user_message.strip()}")
-    parts.append("Return ONLY the single-line JSON object.")
+    parts.append("Return ONLY the single-line JSON object starting with { and ending with }.")
 
     return [
         {"role": "system", "content": STRATEGIST_SYSTEM_PROMPT},
@@ -158,10 +158,10 @@ def _default_strategy(
 
 
 def _salvage_truncated_json(text: str) -> Optional[dict]:
-    """Recovers flat string/bool JSON key-value pairs if generation truncated before '}'."""
-    if "{" not in text:
+    """Recovers flat string/bool JSON key-value pairs if generation truncated or omitted braces."""
+    if not text:
         return None
-    body = text[text.find("{"):]
+    body = text[text.find("{"):] if "{" in text else text
     found: Dict[str, Any] = {}
     for m in re.finditer(r'"([a-zA-Z0-9_]+)"\s*:\s*"((?:[^"\\]|\\.)*)"', body):
         found[m.group(1)] = m.group(2).replace('\\"', '"').strip()
@@ -195,6 +195,14 @@ def _extract_json_object(raw_text: str) -> Optional[dict]:
                     return parsed
             except json.JSONDecodeError:
                 pass
+    elif '"' in cleaned and ":" in cleaned:
+        wrapped = "{" + cleaned.strip().strip(",") + "}"
+        try:
+            parsed = json.loads(wrapped)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
 
     return _salvage_truncated_json(cleaned)
 
@@ -244,12 +252,9 @@ def parse_strategy_json(
     need_personal = bool(raw_ret.get("need_personal_chats", False) or chat_q or person)
     need_sessions = bool(raw_ret.get("need_past_sessions", False) or session_q)
 
-    # If Pass 1 explicitly requested therapy/coping context, never leave the turn as brief casual chat
-    if need_therapy:
-        if mode == "conversational":
-            mode = "supportive"
-        if depth == "brief":
-            depth = "deep"
+    # Keep depth proportional — only force deep on actual crisis/distress
+    if need_therapy and mode == "conversational":
+        mode = "supportive"
 
     retrieval = {
         "need_therapy_ref": need_therapy,

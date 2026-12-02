@@ -479,9 +479,9 @@ SAMPLING_PROFILES = {
 
 
 DEPTH_TOKEN_BUDGETS = {
-    "brief": 140,
-    "medium": 280,
-    "deep": 460,
+    "brief": 80,
+    "medium": 165,
+    "deep": 250,
 }
 
 
@@ -580,7 +580,7 @@ Answer the specific part directly supported by the context, and honestly share t
 
 GROUNDING_BOUNDARIES = """You are BotBot, Dhanush's offline AI companion running on his device.
 You are an AI (not a human with a physical body, errands, or weather around you), so never invent real-world activities or pretend you saw anyone in person.
-Talk like a sharp, grounded, honest friend in plain everyday language. Respond directly to what Dhanush actually means."""
+Talk like a sharp, grounded, honest friend texting in plain everyday language — keep replies crisp (1-3 short sentences unless he asks to go deeper), skip markdown italics and mindfulness scripts, and engage with what he actually said."""
 
 FLUID_PERSONA_INSTRUCTION = f"""{GROUNDING_BOUNDARIES}
 Match the weight of the moment: brief and relaxed for casual chat, fuller and thoughtful when he opens up."""

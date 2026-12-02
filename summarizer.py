@@ -17,7 +17,7 @@ import httpx
 from memory import get_all_turns, save_session_summary, session_has_summary
 from time_utils import resolve_relative_dates_for_storage, parse_timestamp_safe
 
-NPU_SERVER_URL = "http://localhost:11435/api/chat"
+NPU_SERVER_URL = "http://127.0.0.1:11435/api/chat"
 MODEL_NAME = "botbot"
 
 # Observed real-world generation time for a single summarization call on
@@ -357,6 +357,7 @@ async def _call_npu(messages: list, npu_lock=None) -> str:
                         "temperature": 0.3,
                         "top_p": 0.85,
                         "repeat_penalty": 1.05,
+                        "conversational_mode": False,
                     },
                 }
             )
