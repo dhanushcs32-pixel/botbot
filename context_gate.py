@@ -1,13 +1,10 @@
 """
-context_gate.py — Pure Timestamp + Laya Temporal Context Gate
+context_gate.py — Pure Timestamp + Single-Pass Laya Temporal Context Gate
 
-Zero hardcoded phrase/greeting/recall regexes.
-Uses real elapsed timestamps (IST) + a single CPU Laya typed-decision call
-(zero NPU contention) to decide:
-  1. Present conversation burst boundary (persisted per session so Turn 2+
-     never resurrects stale turns dropped on Turn 1).
-  2. Memory scope: present_only | recall_past_chat | personal_archive | saved_links.
-  3. A concise, non-bossy [Time: ...] factual anchor for the model.
+Zero hardcoded phrase regexes.
+Uses real elapsed timestamps (IST) + a single CPU Laya forward pass
+(boundary + memory_scope + mode) to scope memory and emit delta-only
+time tags on the user turn so messages[0] stays 100% static.
 """
 
 import os
@@ -23,16 +20,14 @@ from time_utils import (
     parse_timestamp_safe,
 )
 
-# All temporal thresholds are env-configurable (seconds)
-MIN_FRESH_GAP_SEC = float(os.getenv("BOTBOT_MIN_FRESH_GAP_SEC", str(15 * 60)))             # <15m = same active exchange
-BUCKET_SHIFT_GAP_SEC = float(os.getenv("BOTBOT_BUCKET_SHIFT_GAP_SEC", str(45 * 60)))       # time-of-day shift after 45m
-INTERNAL_BURST_GAP_SEC = float(os.getenv("BOTBOT_INTERNAL_BURST_GAP_SEC", str(90 * 60)))   # internal break inside DB history
-HARD_BURST_BREAK_SEC = float(os.getenv("BOTBOT_HARD_BURST_BREAK_SEC", str(150 * 60)))      # >=2.5h = fresh conversation
-EXPLICIT_RECALL_WINDOW_SEC = float(os.getenv("BOTBOT_RECALL_WINDOW_SEC", str(6 * 3600)))   # widen history on recall
+MIN_FRESH_GAP_SEC = float(os.getenv("BOTBOT_MIN_FRESH_GAP_SEC", str(15 * 60)))
+BUCKET_SHIFT_GAP_SEC = float(os.getenv("BOTBOT_BUCKET_SHIFT_GAP_SEC", str(45 * 60)))
+INTERNAL_BURST_GAP_SEC = float(os.getenv("BOTBOT_INTERNAL_BURST_GAP_SEC", str(90 * 60)))
+HARD_BURST_BREAK_SEC = float(os.getenv("BOTBOT_HARD_BURST_BREAK_SEC", str(150 * 60)))
+EXPLICIT_RECALL_WINDOW_SEC = float(os.getenv("BOTBOT_RECALL_WINDOW_SEC", str(6 * 3600)))
 ROLLING_SUMMARY_MAX_AGE_SEC = float(os.getenv("BOTBOT_ROLLING_MAX_AGE_SEC", str(90 * 60)))
 RECALL_SUMMARY_MAX_AGE_SEC = float(os.getenv("BOTBOT_RECALL_SUMMARY_AGE_SEC", str(24 * 3600)))
 
-# Remembers the active burst start timestamp per session so Turn 2+ stays anchored cleanly
 _SESSION_BURST_FLOOR: Dict[str, float] = {}
 
 
@@ -53,7 +48,6 @@ def slice_present_conversation(
     session_id: Optional[str] = None,
     explicit_recall: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Pure timestamp + session-floor history slicing (zero phrase regexes)."""
     cur_dt = get_current_time(now)
     cur_utc = cur_dt.astimezone(timezone.utc)
     cur_bucket = get_time_bucket(cur_dt.hour)
@@ -68,7 +62,6 @@ def slice_present_conversation(
             "dropped_stale_turns": 0,
         }
 
-    # Respect the active session burst floor unless the user is recalling older chat
     floor_ts = None if explicit_recall else (_SESSION_BURST_FLOOR.get(session_id) if session_id else None)
     scoped = turns
     dropped_by_floor = 0
@@ -136,6 +129,27 @@ def slice_present_conversation(
     }
 
 
+def _build_delta_time_prefix(
+    cur_dt: datetime,
+    cur_bucket: str,
+    prev_bucket: Optional[str],
+    gap_sec: Optional[float],
+    is_fresh_burst: bool,
+) -> str:
+    """Emits a compact time tag ONLY on new burst, time-of-day shift, or >=15m gap.
+    Rapid back-and-forth turns (<15m, same bucket) emit zero time tokens."""
+    day_bucket = f"{cur_dt.strftime('%a')} {cur_bucket}"
+    if is_fresh_burst:
+        if gap_sec is not None and gap_sec >= 3600:
+            return f"[Time: {day_bucket}, after {human_gap(gap_sec).replace(' ago', '')}]"
+        return f"[Time: {day_bucket}]"
+    if prev_bucket and prev_bucket != cur_bucket:
+        return f"[Time: now {cur_bucket}]"
+    if gap_sec is not None and gap_sec >= MIN_FRESH_GAP_SEC:
+        return f"[Time: {human_gap(gap_sec).replace(' ago', '')} later]"
+    return ""
+
+
 def decide_context_scope(
     message: str,
     raw_history: List[Dict[str, Any]],
@@ -147,13 +161,11 @@ def decide_context_scope(
     distress_flag: bool = False,
     is_guest: bool = False,
 ) -> Dict[str, Any]:
-    """Combines real timestamps with Laya's typed decision to scope memory cleanly."""
     cur_dt = get_current_time(now)
     cur_utc = cur_dt.astimezone(timezone.utc)
     cur_bucket = get_time_bucket(cur_dt.hour)
     msg = (message or "").strip()
 
-    # 1. Preliminary timestamp slice (keeps only recent burst turns as evidence for Laya)
     active_history, slice_meta = slice_present_conversation(
         raw_history, now=cur_dt, session_id=session_id, explicit_recall=False
     )
@@ -161,7 +173,7 @@ def decide_context_scope(
     prev_bucket = slice_meta.get("prev_bucket")
     bucket_changed = prev_bucket is not None and prev_bucket != cur_bucket
 
-    # 2. Ask Laya dynamically for boundary + memory scope (zero regexes)
+    # Single-pass Laya CPU call: boundary + memory_scope + behavioral mode
     laya_dec = decide_temporal_memory_scope(
         user_message=msg,
         recent_turns=active_history[-4:] if active_history else raw_history[-4:],
@@ -173,13 +185,14 @@ def decide_context_scope(
     boundary_conf = laya_dec["boundary_confidence"]
     memory_scope = laya_dec["memory_scope"]
     scope_conf = laya_dec["memory_scope_confidence"]
+    laya_mode = laya_dec.get("mode", "conversational")
+    laya_mode_conf = laya_dec.get("mode_confidence", 0.5)
+    laya_mode_probs = laya_dec.get("mode_probabilities", {laya_mode: laya_mode_conf})
     used_fallback = laya_dec["used_fallback"]
 
-    # Require real confidence before pulling heavy external memory scopes
     if memory_scope != "present_only" and scope_conf < 0.55:
         memory_scope = "present_only"
 
-    # If Laya detects an explicit recall of past chat, widen history window cleanly
     is_recall = (memory_scope == "recall_past_chat")
     if is_recall and slice_meta["dropped_stale_turns"] > 0:
         active_history, slice_meta = slice_present_conversation(
@@ -192,12 +205,10 @@ def decide_context_scope(
         burst_reason = slice_meta["reason"]
 
         if not is_fresh_burst and gap_sec is not None:
-            # Time-of-day shift across >=45m starts fresh unless Laya strongly says it's a continuation
             if bucket_changed and gap_sec >= BUCKET_SHIFT_GAP_SEC:
                 if used_fallback or not (boundary == "continue_thread" and boundary_conf >= 0.70):
                     is_fresh_burst = True
                     burst_reason = f"bucket_shift:{prev_bucket}->{cur_bucket}"
-            # Moderate silence (>=15m): let Laya decide if this is a fresh check-in/reset
             elif gap_sec >= MIN_FRESH_GAP_SEC and not used_fallback:
                 if boundary == "fresh_start" and boundary_conf >= 0.55:
                     is_fresh_burst = True
@@ -209,7 +220,6 @@ def decide_context_scope(
             if session_id:
                 _SESSION_BURST_FLOOR[session_id] = cur_utc.timestamp() - 1.0
 
-    # 3. Derive clean boolean memory gates from timestamp + Laya decision
     if is_recall:
         allow_rolling_summary = True
         rolling_max_age_sec = RECALL_SUMMARY_MAX_AGE_SEC
@@ -226,14 +236,13 @@ def decide_context_scope(
     )
     allow_links = (not is_guest) and (memory_scope == "saved_links")
 
-    # 4. Pure factual time anchor (no bossy style constraints)
-    formatted_now = cur_dt.strftime("%a %d %b, %I:%M %p")
-    if is_fresh_burst:
-        gap_txt = f" after {human_gap(gap_sec)}" if gap_sec and gap_sec >= 120 else ""
-        temporal_directive = f"[Time: {formatted_now} ({cur_bucket}) | New conversation{gap_txt}]"
-    else:
-        gap_txt = human_gap(gap_sec) if gap_sec is not None else "just now"
-        temporal_directive = f"[Time: {formatted_now} ({cur_bucket}) | Ongoing chat, last turn {gap_txt}]"
+    user_time_prefix = _build_delta_time_prefix(
+        cur_dt=cur_dt,
+        cur_bucket=cur_bucket,
+        prev_bucket=prev_bucket,
+        gap_sec=gap_sec,
+        is_fresh_burst=is_fresh_burst,
+    )
 
     return {
         "active_history": active_history,
@@ -246,11 +255,16 @@ def decide_context_scope(
         "memory_scope_confidence": scope_conf,
         "boundary": boundary,
         "boundary_confidence": boundary_conf,
+        "mode": laya_mode,
+        "mode_confidence": laya_mode_conf,
+        "mode_probabilities": laya_mode_probs,
+        "laya_latency_ms": laya_dec.get("latency_ms", 0.0),
         "used_fallback": used_fallback,
         "allow_rolling_summary": allow_rolling_summary,
         "rolling_max_age_sec": rolling_max_age_sec,
         "allow_past_summaries": allow_past_summaries,
         "allow_personal_rag": allow_personal_rag,
         "allow_links": allow_links,
-        "temporal_directive": temporal_directive,
+        "temporal_directive": "",       # kept empty so messages[0] stays 100% static
+        "user_time_prefix": user_time_prefix,
     }

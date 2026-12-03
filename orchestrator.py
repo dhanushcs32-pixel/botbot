@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional
 
 from rag import is_trivial_message, SIGNOFF_REGEX
 
-ENABLE_TWO_PASS_ORCHESTRATOR = os.environ.get("ENABLE_TWO_PASS_ORCHESTRATOR", "1").lower() in ("1", "true", "yes")
+ENABLE_TWO_PASS_ORCHESTRATOR = os.environ.get("ENABLE_TWO_PASS_ORCHESTRATOR", "0").lower() in ("1", "true", "yes")
 
 VALID_MODES = {"supportive", "guidance", "conversational"}
 VALID_STANCES = {

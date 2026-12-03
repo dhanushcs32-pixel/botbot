@@ -710,11 +710,15 @@ def decide_temporal_memory_scope(
     t0 = time.perf_counter()
     model = get_laya_model()
     if model is None:
+        h_mode = _heuristic_classify_mode(user_message)
         return {
             "boundary": "continue_thread",
             "boundary_confidence": 0.0,
             "memory_scope": "present_only",
             "memory_scope_confidence": 0.0,
+            "mode": h_mode,
+            "mode_confidence": 1.0,
+            "mode_probabilities": {h_mode: 1.0},
             "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
             "used_fallback": True,
         }
@@ -762,27 +766,46 @@ def decide_temporal_memory_scope(
                 "saved_links": "Explicitly asks for a saved URL, link, bookmark, or portal.",
             },
         },
+        "mode": {
+            "type": "choice",
+            "instructions": "What conversational mode best fits this user message?",
+            "criteria": {
+                "conversational": "Casual talk, greetings, banter, or friendly chat.",
+                "supportive": "Emotional distress, pain, sadness, anxiety, or feeling overwhelmed.",
+                "guidance": "Asking for advice, direction, or career and life planning.",
+            },
+        },
     }
 
     raw = _predict_raw(model, state_text, questions, max_len=256)
     dur_ms = round((time.perf_counter() - t0) * 1000, 2)
     if not raw or "answers" not in raw:
+        h_mode = _heuristic_classify_mode(user_message)
         return {
             "boundary": "continue_thread",
             "boundary_confidence": 0.0,
             "memory_scope": "present_only",
             "memory_scope_confidence": 0.0,
+            "mode": h_mode,
+            "mode_confidence": 1.0,
+            "mode_probabilities": {h_mode: 1.0},
             "latency_ms": dur_ms,
             "used_fallback": True,
         }
 
     b_ans = raw["answers"].get("boundary", {})
     m_ans = raw["answers"].get("memory_scope", {})
+    mode_ans = raw["answers"].get("mode", {})
+    mode_choice = mode_ans.get("choice", _heuristic_classify_mode(user_message))
+    mode_conf = round(_get_confidence(mode_ans, 0.5), 3)
     return {
         "boundary": b_ans.get("choice", "continue_thread"),
         "boundary_confidence": round(_get_confidence(b_ans, 0.5), 3),
         "memory_scope": m_ans.get("choice", "present_only"),
         "memory_scope_confidence": round(_get_confidence(m_ans, 0.5), 3),
+        "mode": mode_choice,
+        "mode_confidence": mode_conf,
+        "mode_probabilities": mode_ans.get("probabilities", {mode_choice: mode_conf}),
         "latency_ms": dur_ms,
         "used_fallback": False,
     }

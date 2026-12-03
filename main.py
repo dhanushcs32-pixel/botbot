@@ -1569,14 +1569,43 @@ def _prepare_prompt_sync(session_id: str, prompt_message: str, measure_tokens=No
             "retrieval_confidence": 1.0,
         }
     else:
-        laya_routing = detect_mode_detailed(prompt_message, recent_turns=history)
-        is_crisis = laya_routing.get("is_crisis", False)
+        from mode_router import detect_crisis, _detect_mode_heuristic
+        is_crisis = detect_crisis(prompt_message)
         if is_crisis:
             mode = "supportive"
-        elif laya_routing.get("mode") == "guidance" and chosen_profile in ("casual", "short"):
-            mode = "guidance"
+            laya_routing = {
+                "mode": "supportive",
+                "is_crisis": True,
+                "mode_confidence": 1.0,
+                "retrieval_decision": "no_personal_context_needed",
+                "retrieval_confidence": 1.0,
+                "latency_ms": ctx_gate.get("laya_latency_ms", 0.0),
+                "used_fallback": False,
+            }
+        elif not ctx_gate.get("used_fallback", True):
+            laya_m = ctx_gate.get("mode", "conversational")
+            laya_mc = ctx_gate.get("mode_confidence", 0.5)
+            effective_m = laya_m if laya_mc >= 0.55 else _detect_mode_heuristic(prompt_message)
+            laya_routing = {
+                "mode": effective_m,
+                "is_crisis": False,
+                "mode_confidence": laya_mc,
+                "mode_probabilities": ctx_gate.get("mode_probabilities", {effective_m: laya_mc}),
+                "retrieval_decision": "needs_personal_context" if ctx_gate["allow_personal_rag"] else "no_personal_context_needed",
+                "retrieval_confidence": ctx_gate.get("memory_scope_confidence", 0.5),
+                "latency_ms": ctx_gate.get("laya_latency_ms", 0.0),
+                "used_fallback": laya_mc < 0.55,
+            }
+            if effective_m == "guidance" and chosen_profile in ("casual", "short"):
+                mode = "guidance"
+            else:
+                mode = chosen_profile if ENABLE_LIGHT_ORCHESTRATOR else effective_m
         else:
-            mode = chosen_profile if ENABLE_LIGHT_ORCHESTRATOR else laya_routing["mode"]
+            laya_routing = detect_mode_detailed(prompt_message, recent_turns=history)
+            if laya_routing.get("mode") == "guidance" and chosen_profile in ("casual", "short"):
+                mode = "guidance"
+            else:
+                mode = chosen_profile if ENABLE_LIGHT_ORCHESTRATOR else laya_routing["mode"]
 
     if strategy_brief:
         if is_crisis or distress_flag:
@@ -1797,13 +1826,13 @@ def _prepare_prompt_sync(session_id: str, prompt_message: str, measure_tokens=No
     HARD_CAP_TARGET_CHARS = int(target_tokens * HARD_CAP_CHARS_PER_TOKEN)
     HISTORY_PROTECTED_FLOOR_TURNS = 20
 
+    # Keep messages[0] 100% static: put delta-only time tag on the user turn only when time/burst changes
+    time_prefix = ctx_gate.get("user_time_prefix", "") if ENABLE_TIME_NOTE else ""
+    final_user_content = f"{time_prefix} {prompt_message}".strip() if time_prefix else prompt_message
+
     dynamic_parts = []
     if few_shot_block and ENABLE_DYNAMIC_FEW_SHOT:
         dynamic_parts.append(few_shot_block)
-    if time_note_str and ENABLE_TIME_NOTE:
-        dynamic_parts.append(time_note_str)
-    if ctx_gate.get("temporal_directive"):
-        dynamic_parts.append(ctx_gate["temporal_directive"])
     if structured_plan and ENABLE_STRUCTURED_PLAN:
         dynamic_parts.append(structured_plan)
     dynamic_context_str = "\n\n".join(dynamic_parts)
@@ -1812,7 +1841,7 @@ def _prepare_prompt_sync(session_id: str, prompt_message: str, measure_tokens=No
     def _total_prompt_chars(sp: str, hist: list, pm: str) -> int:
         return len(sp) + sum(len(h.get("content", "")) for h in hist) + len(dynamic_context_str) + len(pm)
 
-    total_chars = _total_prompt_chars(system_prompt, history, prompt_message)
+    total_chars = _total_prompt_chars(system_prompt, history, final_user_content)
     trimmed = False
     trim_details = []
 
@@ -1832,7 +1861,7 @@ def _prepare_prompt_sync(session_id: str, prompt_message: str, measure_tokens=No
             [{"role": "system", "content": system_prompt}]
             + _format_history_turns(history)
             + dynamic_system_msg
-            + [{"role": "user", "content": prompt_message}]
+            + [{"role": "user", "content": final_user_content}]
         )
         measured_tokens = measure_tokens(probe)
         if measured_tokens is not None:
@@ -1938,7 +1967,7 @@ def _prepare_prompt_sync(session_id: str, prompt_message: str, measure_tokens=No
                 [{"role": "system", "content": system_prompt}]
                 + _format_history_turns(history)
                 + dynamic_system_msg
-                + [{"role": "user", "content": prompt_message}]
+                + [{"role": "user", "content": final_user_content}]
             )
             real_now = measure_tokens(probe)
             if real_now is None:
@@ -1999,7 +2028,7 @@ def _prepare_prompt_sync(session_id: str, prompt_message: str, measure_tokens=No
         [{"role": "system", "content": system_prompt}]
         + formatted_history
         + dynamic_system_msg
-        + [{"role": "user", "content": prompt_message}]
+        + [{"role": "user", "content": final_user_content}]
     )
 
     return {

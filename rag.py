@@ -12,7 +12,9 @@ using sentence-transformers, no cloud calls involved.
 
 import math
 import os
+import pickle
 import re
+import threading
 import time
 from pathlib import Path
 from datetime import date, datetime, timedelta, timezone
@@ -201,6 +203,7 @@ def score_and_filter_memories(
 # download/loading until the moment a search is actually performed.
 # ----------------------------------------------------------------------
 _embedding_fn = None
+_embedding_lock = threading.Lock()
 _collection = None
 _reference_collection = None
 _chroma_client = None
@@ -216,10 +219,12 @@ def get_chroma_client():
 def get_embedding_fn():
     global _embedding_fn
     if _embedding_fn is None:
-        print("[RAG] Loading embedding model...")
-        _embedding_fn = embedding_functions.SentenceTransformerEmbeddingFunction(
-            model_name="all-MiniLM-L6-v2"
-        )
+        with _embedding_lock:
+            if _embedding_fn is None:
+                print("[RAG] Loading embedding model...")
+                _embedding_fn = embedding_functions.SentenceTransformerEmbeddingFunction(
+                    model_name="all-MiniLM-L6-v2"
+                )
     return _embedding_fn
 
 
@@ -784,41 +789,66 @@ def _bm25_tokenize(text: str) -> list[str]:
     ]
 
 
+_bm25_lock = threading.Lock()
+
+
 def _bm25_get_index(kind: str):
-    """Lazy-build (or refresh) the BM25 index for a collection."""
+    """Lazy-load from vault disk cache or build the BM25 index for a collection."""
     collection = get_collection() if kind == "personal" else get_reference_collection()
     count = collection.count()
     cached = _bm25_cache.get(kind)
     if cached and cached["count"] == count:
         return cached
 
-    import time as _time
-    t0 = _time.time()
-    ids, metas, corpus = [], [], []
-    offset = 0
-    while offset < count:
-        page = collection.get(
-            include=["documents", "metadatas"],
-            limit=BM25_PAGE_SIZE, offset=offset,
-        )
-        page_ids = page.get("ids", [])
-        page_docs = page.get("documents", [])
-        page_metas = page.get("metadatas", [])
-        if not page_ids:
-            break
-        ids.extend(page_ids)
-        metas.extend(page_metas)
-        corpus.extend(page_docs)
-        offset += BM25_PAGE_SIZE
+    with _bm25_lock:
+        cached = _bm25_cache.get(kind)
+        if cached and cached["count"] == count:
+            return cached
 
-    tokenized = [_bm25_tokenize(doc) for doc in corpus]
-    del corpus
-    bm25 = BM25Okapi(tokenized) if tokenized else None
-    entry = {"count": count, "bm25": bm25, "ids": ids, "metas": metas}
-    _bm25_cache[kind] = entry
-    print(f"[rag] BM25 index built for '{kind}': {count} chunks in "
-          f"{_time.time() - t0:.1f}s")
-    return entry
+        import time as _time
+        t0 = _time.time()
+        cache_path = CHROMA_STORE_DIR / f"bm25_{kind}_cache.pkl"
+        if cache_path.exists():
+            try:
+                with open(cache_path, "rb") as f:
+                    disk_entry = pickle.load(f)
+                if isinstance(disk_entry, dict) and disk_entry.get("count") == count:
+                    _bm25_cache[kind] = disk_entry
+                    print(f"[rag] BM25 index loaded from cache for '{kind}': {count} chunks in {_time.time() - t0:.2f}s")
+                    return disk_entry
+            except Exception as e:
+                print(f"[rag] BM25 disk cache invalid for '{kind}' ({e}); rebuilding...")
+
+        ids, metas, corpus = [], [], []
+        offset = 0
+        while offset < count:
+            page = collection.get(
+                include=["documents", "metadatas"],
+                limit=BM25_PAGE_SIZE, offset=offset,
+            )
+            page_ids = page.get("ids", [])
+            page_docs = page.get("documents", [])
+            page_metas = page.get("metadatas", [])
+            if not page_ids:
+                break
+            ids.extend(page_ids)
+            metas.extend(page_metas)
+            corpus.extend(page_docs)
+            offset += BM25_PAGE_SIZE
+
+        tokenized = [_bm25_tokenize(doc) for doc in corpus]
+        del corpus
+        bm25 = BM25Okapi(tokenized) if tokenized else None
+        entry = {"count": count, "bm25": bm25, "ids": ids, "metas": metas}
+        _bm25_cache[kind] = entry
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(cache_path, "wb") as f:
+                pickle.dump(entry, f, protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception as e:
+            print(f"[rag] Could not save BM25 disk cache ({e})")
+        print(f"[rag] BM25 index built & cached for '{kind}': {count} chunks in {_time.time() - t0:.1f}s")
+        return entry
 
 
 def _bm25_rank(kind: str, query: str, predicate, fetch_n: int) -> list[str]:
