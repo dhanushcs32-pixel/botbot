@@ -759,11 +759,11 @@ def decide_temporal_memory_scope(
         },
         "memory_scope": {
             "type": "choice",
-            "instructions": "Which memory source is needed to answer the new user message?",
+            "instructions": "Does the new user message explicitly ask to look up older stored memory, or is it normal present-moment chat?",
             "criteria": {
-                "present_only": "Normal live conversation, venting, check-in, or question answerable from the current chat alone.",
-                "recall_past_chat": "Explicitly asks to recall, summarize, or continue an earlier conversation with the assistant.",
-                "personal_archive": "Explicitly asks to look up past WhatsApp/Instagram chats, notes, journals, or specific past dates.",
+                "present_only": "Normal live chat, short reactions, acknowledgments, greetings, venting, or continuing the current exchange.",
+                "recall_past_chat": "Explicitly asks to remember, summarize, or look back at an older past session from earlier or yesterday.",
+                "personal_archive": "Explicitly asks to search past WhatsApp/Instagram chats, personal notes, journals, or specific past dates.",
                 "saved_links": "Explicitly asks for a saved URL, link, bookmark, or portal.",
             },
         },
@@ -804,6 +804,7 @@ def decide_temporal_memory_scope(
         "boundary_confidence": round(_get_confidence(b_ans, 0.5), 3),
         "memory_scope": m_ans.get("choice", "present_only"),
         "memory_scope_confidence": round(_get_confidence(m_ans, 0.5), 3),
+        "memory_scope_probabilities": m_ans.get("probabilities", {}),
         "mode": mode_choice,
         "mode_confidence": mode_conf,
         "mode_probabilities": mode_ans.get("probabilities", {mode_choice: mode_conf}),

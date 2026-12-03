@@ -350,7 +350,7 @@ def scrub_reply(text: str, session_id: str = "", mode: str = "", is_crisis: bool
     # 1. Strip raw model control tags: <think>...</think>, <|im_end|>, <|endoftext|>, <|im_start|>
     text = re.sub(r'(?s)<think>.*?</think>', '', text)
     text = re.sub(r'(?s)<\|thought>.*?<thought\|>', '', text)
-    text = re.sub(r'<\|im_end\|>|<\|endoftext\|>|<\|im_start\|>|<turn\|>|<\|turn>|<eos>|<bos>', '', text)
+    text = re.sub(r'<\|im_end\|>|<\|endoftext\|>|<\|im_start\|>|<turn\|>|<\|turn>|<eos>|<bos>|</?(?:reasoning|reply)>', '', text, flags=re.IGNORECASE)
 
     # 1b. Strip accidental timestamp/time-note/plan leaks
     text = re.sub(r'(?i)\s*\[now:[^\]]*\]', '', text)
@@ -2488,8 +2488,8 @@ COT_NOTE = ("model's self-reported reasoning — NOT verified to reflect its "
 # system prompt so it never displaces the style profile's last-position
 # advantage and never eats RAG context via the trim cascade.
 COT_INSTRUCTION = (
-    "[FORMAT: Write brief thoughts inside <reasoning>...</reasoning>, then close </reasoning> "
-    "and write your actual reply inside <reply>...</reply>.]"
+    "[FORMAT: Write 1 literal sentence inside <reasoning>...</reasoning> about ONLY the exact message above "
+    "(do not invent unstated events or people). Close </reasoning>, then write your direct second-person ('you') reply inside <reply>...</reply>.]"
 )
 
 
@@ -2520,7 +2520,7 @@ def _parse_cot_output(raw: str):
     p_open = raw.find("<reply>", r_close)
     if p_open == -1:
         # If model did not wrap the subsequent text in <reply>, accept text after </reasoning>
-        post_reasoning = raw[r_close + len("</reasoning>"):].strip()
+        post_reasoning = re.sub(r"</?(?:reasoning|reply)>", "", raw[r_close + len("</reasoning>"):], flags=re.IGNORECASE).strip()
         if post_reasoning:
             return reasoning, post_reasoning
         return None, "missing <reply> block after reasoning"

@@ -261,6 +261,9 @@ def _normalize_vlm_messages(messages: List[Dict[str, str]]) -> List[Dict[str, st
         else:
             conv.append({"role": role, "content": content})
 
+    while conv and conv[0]["role"] == "assistant":
+        conv.pop(0)
+
     normalized: List[Dict[str, str]] = []
     if sys_parts:
         normalized.append({"role": "system", "content": "\n\n".join(sys_parts)})

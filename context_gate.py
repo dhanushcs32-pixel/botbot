@@ -119,13 +119,17 @@ def slice_present_conversation(
             break
 
     active = scoped[keep_from:]
+    leading_dropped = 0
+    while active and active[0].get("role") == "assistant":
+        active = active[1:]
+        leading_dropped += 1
     return active, {
         "is_fresh_burst": len(active) == 0,
         "reason": "explicit_recall_window" if explicit_recall else "active_burst",
         "gap_from_last_sec": round(gap_from_last, 1),
         "cur_bucket": cur_bucket,
         "prev_bucket": prev_bucket,
-        "dropped_stale_turns": dropped_by_floor + keep_from,
+        "dropped_stale_turns": dropped_by_floor + keep_from + leading_dropped,
     }
 
 
@@ -140,7 +144,7 @@ def _build_delta_time_prefix(
     Rapid back-and-forth turns (<15m, same bucket) emit zero time tokens."""
     day_bucket = f"{cur_dt.strftime('%a')} {cur_bucket}"
     if is_fresh_burst:
-        if gap_sec is not None and gap_sec >= 3600:
+        if gap_sec is not None and gap_sec >= 86400:
             return f"[Time: {day_bucket}, after {human_gap(gap_sec).replace(' ago', '')}]"
         return f"[Time: {day_bucket}]"
     if prev_bucket and prev_bucket != cur_bucket:
@@ -190,8 +194,17 @@ def decide_context_scope(
     laya_mode_probs = laya_dec.get("mode_probabilities", {laya_mode: laya_mode_conf})
     used_fallback = laya_dec["used_fallback"]
 
-    if memory_scope != "present_only" and scope_conf < 0.38:
-        memory_scope = "present_only"
+    # Pure structural guard (zero phrase lists): 1-2 word non-questions (e.g. "Uhh alr", "Hi")
+    # cannot be explicit cross-session/archive lookup queries.
+    word_count = len(msg.split())
+    if memory_scope != "present_only":
+        if word_count <= 2 and "?" not in msg:
+            memory_scope = "present_only"
+        else:
+            m_probs = laya_dec.get("memory_scope_probabilities") or {}
+            p_present = float(m_probs.get("present_only", 0.0))
+            if scope_conf < 0.50 or (p_present > 0.0 and scope_conf < p_present + 0.10):
+                memory_scope = "present_only"
 
     is_recall = (memory_scope == "recall_past_chat")
     if is_recall and slice_meta["dropped_stale_turns"] > 0:
