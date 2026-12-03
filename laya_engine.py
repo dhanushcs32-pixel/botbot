@@ -14,6 +14,7 @@ Encapsulates the 'convaiinnovations/laya' ModernBERT (~421M) typed-decision mode
 import os
 # Prevent TensorFlow / Abseil deadlock & TF DLL scanning on Windows before any imports
 os.environ.setdefault("USE_TF", "0")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 import time
 import re

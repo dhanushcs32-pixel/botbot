@@ -20,7 +20,7 @@ from time_utils import (
     parse_timestamp_safe,
 )
 
-MIN_FRESH_GAP_SEC = float(os.getenv("BOTBOT_MIN_FRESH_GAP_SEC", str(15 * 60)))
+MIN_FRESH_GAP_SEC = float(os.getenv("BOTBOT_MIN_FRESH_GAP_SEC", str(30 * 60)))
 BUCKET_SHIFT_GAP_SEC = float(os.getenv("BOTBOT_BUCKET_SHIFT_GAP_SEC", str(45 * 60)))
 INTERNAL_BURST_GAP_SEC = float(os.getenv("BOTBOT_INTERNAL_BURST_GAP_SEC", str(90 * 60)))
 HARD_BURST_BREAK_SEC = float(os.getenv("BOTBOT_HARD_BURST_BREAK_SEC", str(150 * 60)))
@@ -190,7 +190,7 @@ def decide_context_scope(
     laya_mode_probs = laya_dec.get("mode_probabilities", {laya_mode: laya_mode_conf})
     used_fallback = laya_dec["used_fallback"]
 
-    if memory_scope != "present_only" and scope_conf < 0.55:
+    if memory_scope != "present_only" and scope_conf < 0.38:
         memory_scope = "present_only"
 
     is_recall = (memory_scope == "recall_past_chat")
@@ -210,7 +210,7 @@ def decide_context_scope(
                     is_fresh_burst = True
                     burst_reason = f"bucket_shift:{prev_bucket}->{cur_bucket}"
             elif gap_sec >= MIN_FRESH_GAP_SEC and not used_fallback:
-                if boundary == "fresh_start" and boundary_conf >= 0.55:
+                if boundary == "fresh_start" and boundary_conf >= 0.65:
                     is_fresh_burst = True
                     burst_reason = f"laya_fresh_start({boundary_conf:.2f})"
 
