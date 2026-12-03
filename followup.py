@@ -55,6 +55,7 @@ stage schedule itself is untouched by failures: it only advances on
 confirmed success, exactly as before.
 """
 
+import os
 import time
 import datetime as _dt
 from typing import Callable, Awaitable, Dict, Optional, Tuple
@@ -177,22 +178,34 @@ def _required_failure_delay_seconds(fail_count: int) -> float:
     return FAILURE_BACKOFF_SECONDS[idx]
 
 
-def _get_or_reset_state(session_id: str, last_active: float, now: float) -> dict:
-    """
-    Return this session's tracked followup state, resetting it to
-    stage 0 (and re-classifying active/not-active) if this is the
-    first time we've seen it, or if its last-message timestamp has
-    moved forward since we last checked (i.e. a new message arrived).
-    """
+_last_live_activity: Dict[str, float] = {}
+
+
+def record_user_activity(session_id: str, ts: Optional[float] = None) -> None:
+    """Tracks live user activity (including CoT turns) so followups never interrupt active chat."""
+    now = ts if ts is not None else time.time()
+    _last_live_activity[session_id] = now
     state = _followup_state.get(session_id)
-    if state is None or state["last_msg_at"] != last_active:
-        time_since_msg = now - last_active
+    if state is not None:
+        state["last_event_at"] = now
+        state["stage"] = 0
+        state["classified_active"] = True
+
+
+def _get_or_reset_state(session_id: str, last_active: float, now: float) -> dict:
+    """Tracks followup timing; anchors first-seen reconnects to now so reconnects never fire instantly."""
+    live_ts = _last_live_activity.get(session_id, 0.0)
+    effective_last = max(last_active, live_ts)
+    state = _followup_state.get(session_id)
+    if state is None or state["last_msg_at"] != effective_last:
+        time_since_msg = now - effective_last
         classified_active = time_since_msg <= ACTIVE_RECENCY_THRESHOLD_SECONDS
+        anchor_event_at = now if (state is None and not classified_active) else effective_last
         state = {
-            "last_msg_at": last_active,
+            "last_msg_at": effective_last,
             "classified_active": classified_active,
             "stage": 0,
-            "last_event_at": last_active,
+            "last_event_at": anchor_event_at,
             "fail_count": 0,
             "last_fail_at": None,
         }
@@ -258,54 +271,32 @@ async def _ask_model_for_followup(
                 _log(f"[followup] skipping session '{session_id}': recent assistant turn was emotional/distress support")
                 return None
 
-    # Extract topic from the last user turn
-    last_user_turn = next((t.get("content", "") for t in reversed(history) if t.get("role") == "user"), "")
-    topic = extract_message_focus(last_user_turn)
-    if topic in ("user message", "general check-in", "user greeting", "user preference"):
-        topic = "his day"
-
+    owner_name = os.getenv("BOTBOT_USER_NAME", "Dhanush")
     followup_system_prompt = (
-        "You are texting your close friend Dhanush from his phone.\n"
-        f"Send one short casual check-in about {topic}.\n"
-        "Strict rules: 1 short sentence (6-15 words). Casual lowercase text. "
-        "Do not invent shared plans, do not claim to see him, and do not use poetic metaphors."
+        f"You are {owner_name}'s close friend checking in casually based on your recent conversation. "
+        "Send a brief, natural check-in message."
     )
 
     clean_history = history[-4:]
     messages = [
         {"role": "system", "content": followup_system_prompt}
     ] + clean_history + [
-        {"role": "user", "content": f"[Check in casually with Dhanush about {topic} in one short sentence.]"}
+        {"role": "user", "content": "[Send a brief, natural check-in based on the recent turns.]"}
     ]
 
     try:
-        raw_reply = await call_model(messages, num_predict=35)
+        raw_reply = await call_model(messages, num_predict=64)
     except TypeError:
         raw_reply = await call_model(messages)
     if not raw_reply:
         return None
 
     cleaned = scrub(raw_reply, session_id)
-    if cleaned and len(cleaned) > 120:
-        truncated = cleaned[:120]
-        last_punct = max(truncated.rfind(". "), truncated.rfind("? "), truncated.rfind("! "))
-        if last_punct > 40:
-            cleaned = truncated[:last_punct + 1].strip()
-        else:
-            cleaned = truncated.rsplit(" ", 1)[0].strip()
-
-    if not cleaned:
+    if not cleaned or len(cleaned) < 12 or len(cleaned.split()) < 3:
+        _log(f"[followup] rejected too-short followup for '{session_id}': {cleaned!r}")
         return None
 
-    # Validation: reject stock phrases, body/eating claims, or poetic filler
     import re
-    if STOCK_REGEX.search(cleaned):
-        _log(f"[followup] rejected stock phrase in followup: {cleaned}")
-        return None
-
-    if re.search(r"(?i)\b(i saw you|let'?s (?:just )?eat|i was gonna eat|let'?s head|we'?re (?:already )?halfway|aizen)\b", cleaned):
-        _log(f"[followup] rejected invalid physical/invented claim in followup: {cleaned}")
-        return None
 
     # Anti-duplicate guard: never emit a follow-up that duplicates or heavily overlaps
     # with the last assistant message

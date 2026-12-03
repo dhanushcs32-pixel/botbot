@@ -58,6 +58,7 @@ from memory import (
     get_summary_for_session, get_important_links, maybe_rollup_session,
     is_test_session, session_has_summary, get_sessions_with_last_activity,
     count_turns, save_bot_initiated_message, get_current_session_summary,
+    get_recent_rolling_summary,
     get_full_session_history, deduplicate_assistant_turns, get_last_user_timestamp,
     filter_clean_history,
 )
@@ -65,6 +66,7 @@ from time_utils import (
     time_note, human_gap, get_time_bucket, get_current_time, parse_timestamp_safe,
     is_new_session, resolve_relative_dates_for_storage, format_memory_dates_for_retrieval
 )
+from context_gate import decide_context_scope, slice_present_conversation
 
 ENABLE_TIME_NOTE = os.environ.get("ENABLE_TIME_NOTE", "1").lower() in ("1", "true", "yes")
 USE_FEW_SHOT_IN_PROMPT = os.environ.get("USE_FEW_SHOT_IN_PROMPT", "0").lower() in ("1", "true", "yes")
@@ -78,7 +80,7 @@ from semantic_style_check import strip_semantic_violations
 from summarizer import summarize_session, summarize_turns_batch
 from media import process_uploaded_file, decode_app_attachment
 from secret_key import API_KEYS
-from followup import check_and_send_followups
+from followup import check_and_send_followups, record_user_activity
 from tone_reader import orchestrate_turn, ENABLE_LIGHT_ORCHESTRATOR
 from orchestrator import (
     ENABLE_TWO_PASS_ORCHESTRATOR,
@@ -355,6 +357,8 @@ def scrub_reply(text: str, session_id: str = "", mode: str = "", is_crisis: bool
     text = re.sub(r'(?i)\s*\[after[^\]]*gap\]', '', text)
     text = re.sub(r'(?i)\s*\[you last spoke:[^\]]*\]', '', text)
     text = re.sub(r'(?i)\s*\[plan:[^\]]*\]', '', text)
+    text = re.sub(r'(?i)\s*\[time:[^\]]*\]', '', text)
+    text = re.sub(r'(?i)\s*\[temporal context:[^\]]*\]', '', text)
     text = re.sub(r'(?i)\s*\[examples of how you text[^\]]*\]', '', text)
     text = re.sub(r'[ \t]{2,}', ' ', text)
 
@@ -366,8 +370,9 @@ def scrub_reply(text: str, session_id: str = "", mode: str = "", is_crisis: bool
     text = re.sub(r'(?:\.\s+){2,}\.?', '.', text)
     text = re.sub(r'\bJust\.\s*\.*', '', text, flags=re.IGNORECASE)
 
-    # 4. Strip leading "Aah, I see." filler if the model emits it
-    text = re.sub(r'^Aah,\s*(?:I\s+see[.,!]?\s*)?', '', text, flags=re.IGNORECASE)
+    aggressive_scrub = os.environ.get("ENABLE_AGGRESSIVE_SCRUB", "0").lower() in ("1", "true", "yes")
+    if aggressive_scrub:
+        text = re.sub(r'^Aah,\s*(?:I\s+see[.,!]?\s*)?', '', text, flags=re.IGNORECASE)
 
     # 5. Collapse 2x+ consecutive repeated phrases/clauses (e.g. "I'm here. I'm here.")
     text = re.sub(
@@ -389,20 +394,18 @@ def scrub_reply(text: str, session_id: str = "", mode: str = "", is_crisis: bool
     text = EMOJI_PATTERN.sub('', text)
     text = re.sub(r'[ \t]{2,}', ' ', text)
 
-    # 8. Fix 6: Strip clashing double-openers (e.g. "true Nah, no fight..." -> "Nah, no fight...")
-    double_match = re.match(
-        r'^(?:true|honestly|fair enough|fair|yeah|yep|nah|no|man|oof|hey|bro|lowkey|ngl)\s*[,.:;]?\s+'
-        r'(nah|no|yeah|yep|honestly|fair enough|fair|man|oof|hey|bro|lowkey|ngl)\b',
-        text,
-        re.IGNORECASE
-    )
-    if double_match:
-        second_opener = double_match.group(1)
-        rest = text[double_match.end():]
-        text = f"{second_opener}{rest}".strip()
-
-    # 9. Tiered semantic AI-tell / formal-signoff stripping
-    text, _ = strip_semantic_violations(text, session_id=session_id, mode=mode)
+    if aggressive_scrub:
+        double_match = re.match(
+            r'^(?:true|honestly|fair enough|fair|yeah|yep|nah|no|man|oof|hey|bro|lowkey|ngl)\s*[,.:;]?\s+'
+            r'(nah|no|yeah|yep|honestly|fair enough|fair|man|oof|hey|bro|lowkey|ngl)\b',
+            text,
+            re.IGNORECASE
+        )
+        if double_match:
+            second_opener = double_match.group(1)
+            rest = text[double_match.end():]
+            text = f"{second_opener}{rest}".strip()
+        text, _ = strip_semantic_violations(text, session_id=session_id, mode=mode)
 
     return text.strip()
 
@@ -1012,6 +1015,7 @@ def _cancel_pending_rollup(session_id: str) -> None:
 
 def _schedule_debounced_rollup(session_id: str) -> None:
     _cancel_pending_rollup(session_id)
+    record_user_activity(session_id)
     _active_generating_sessions.add(session_id)
 
     async def _delayed():
@@ -1422,13 +1426,14 @@ def extract_input_signals(
 def _prepare_orchestrator_inputs_sync(session_id: str, prompt_message: str, is_guest: bool = False) -> Dict[str, Any]:
     """Lightweight CPU prep for Pass 1 strategist (history, time note, signals, known_people names)."""
     raw_history = get_recent_history(session_id)
-    history = filter_clean_history(raw_history, max_assistant_turns=6)
+    cur_dt = get_current_time()
+    history = filter_clean_history(raw_history, max_assistant_turns=8, max_user_turns=8)
     cleaned_input = clean_user_input(prompt_message)
+    history, _ = slice_present_conversation(history, now=cur_dt, session_id=session_id)
     merged_message, history, fragment_count = merge_user_fragments(
         cleaned_input, history, threshold_seconds=120.0
     )
     last_user_ts = get_last_user_timestamp(session_id)
-    cur_dt = get_current_time()
     t_bucket = get_time_bucket(cur_dt.hour)
     parsed_last = parse_timestamp_safe(last_user_ts) if last_user_ts else None
     gap_sec = (cur_dt.astimezone(timezone.utc) - parsed_last).total_seconds() if parsed_last else 0.0
@@ -1468,10 +1473,37 @@ def _prepare_prompt_sync(session_id: str, prompt_message: str, measure_tokens=No
     recent_bot_replies_full = [
         h.get("content", "") for h in raw_history if h.get("role") == "assistant" and h.get("content")
     ][-8:]
-    history = filter_clean_history(raw_history, max_assistant_turns=6)
+    history = filter_clean_history(raw_history, max_assistant_turns=8, max_user_turns=8)
 
     # Phase 6: App noise clean & Multi-fragment merger
     cleaned_input = clean_user_input(prompt_message)
+    cur_dt = get_current_time(now_override)
+
+    known_people_set = set()
+    has_date_ref = False
+    if not is_guest:
+        try:
+            from rag import parse_date_reference
+            known_people_set = get_known_people()
+            has_date_ref = parse_date_reference(cleaned_input) is not None
+        except Exception:
+            pass
+
+    ctx_gate = decide_context_scope(
+        message=cleaned_input,
+        raw_history=history,
+        now=cur_dt,
+        session_id=session_id,
+        known_people=known_people_set,
+        has_date_ref=has_date_ref,
+        is_guest=is_guest,
+    )
+    if history_override is None:
+        history = ctx_gate["active_history"]
+        recent_bot_replies_full = [
+            h.get("content", "") for h in history if h.get("role") == "assistant" and h.get("content")
+        ][-8:]
+
     merged_message, history, fragment_count = merge_user_fragments(
         cleaned_input, history, threshold_seconds=120.0, now=now_override
     )
@@ -1486,7 +1518,6 @@ def _prepare_prompt_sync(session_id: str, prompt_message: str, measure_tokens=No
     else:
         last_user_ts = get_last_user_timestamp(session_id)
 
-    cur_dt = get_current_time(now_override)
     t_bucket = get_time_bucket(cur_dt.hour)
     if last_user_ts:
         parsed_last = parse_timestamp_safe(last_user_ts)
@@ -1494,8 +1525,8 @@ def _prepare_prompt_sync(session_id: str, prompt_message: str, measure_tokens=No
     else:
         gap_sec = 0.0
 
-    # Fresh session window when memory.py trimmed stale >6h turns
-    is_fresh_session_window = (history_override is None and len(history) == 0)
+    # Fresh conversation window from temporal burst gate
+    is_fresh_session_window = (history_override is None and ctx_gate["is_fresh_burst"])
 
     # Phase 6: Input signals
     signals = extract_input_signals(
@@ -1588,10 +1619,8 @@ def _prepare_prompt_sync(session_id: str, prompt_message: str, measure_tokens=No
                 explicit_personal = True
         except Exception:
             pass
-        # Never let Pass 1 pull unsolicited personal chats on normal conversation
-        context_lookup_attempted = bool(
-            explicit_personal or (ret_cfg.get("need_personal_chats") and signals.get("needs_retrieval"))
-        )
+        # Dynamic gate driven by Laya memory_scope (no hardcoded phrase tables)
+        context_lookup_attempted = bool(ctx_gate["allow_personal_rag"])
         if context_lookup_attempted:
             personal_context = search_personal_data(
                 personal_q or prompt_message,
@@ -1602,11 +1631,7 @@ def _prepare_prompt_sync(session_id: str, prompt_message: str, measure_tokens=No
             ref_q = (ret_cfg.get("therapy_query") or prompt_message).strip()
             reference_context = search_reference_data(ref_q, top_k=max(3, policy.get("reference_top_k", 3)))
     else:
-        bypass_retrieval = (
-            is_guest or
-            (not signals["needs_retrieval"]) or
-            should_bypass_personal_retrieval(prompt_message, laya_routing=laya_routing)
-        )
+        bypass_retrieval = is_guest or (not ctx_gate["allow_personal_rag"])
         context_lookup_attempted = not bypass_retrieval
         if not is_guest:
             if context_lookup_attempted:
@@ -1633,15 +1658,15 @@ def _prepare_prompt_sync(session_id: str, prompt_message: str, measure_tokens=No
             MEMORY_RECALL_KEYWORDS = (
                 "remember", "talked about", "earlier", "last time", "yesterday", "we said", "we talked", "recall"
             )
-            summaries_limit = policy["summaries_limit"]
+            summaries_limit = policy["summaries_limit"] if ctx_gate["allow_past_summaries"] else 0
             summary_query = prompt_message
-            if strategy_brief and strategy_brief.get("parse_ok"):
+            if ctx_gate["allow_past_summaries"] and strategy_brief and strategy_brief.get("parse_ok"):
                 ret_cfg = strategy_brief.get("retrieval") or {}
                 if ret_cfg.get("need_past_sessions"):
                     summaries_limit = max(summaries_limit, 3)
                     if ret_cfg.get("session_query"):
                         summary_query = ret_cfg["session_query"]
-            if summaries_limit == 0 and any(kw in prompt_message.lower() for kw in MEMORY_RECALL_KEYWORDS):
+            if ctx_gate["allow_past_summaries"] and summaries_limit == 0 and any(kw in prompt_message.lower() for kw in MEMORY_RECALL_KEYWORDS):
                 summaries_limit = 3
 
             is_bot_feedback = any(p in prompt_message.lower() for p in ("u just started", "you just started", "going crazy", "werent there", "weren't there", "not helping"))
@@ -1651,7 +1676,10 @@ def _prepare_prompt_sync(session_id: str, prompt_message: str, measure_tokens=No
             session_summaries_text = "\n".join(f"- {s}" for s in summaries) if summaries else ""
 
             known_sessions = [sid for sid in get_all_session_ids() if not is_test_session(sid)]
-            mentioned_session = detect_mentioned_session(prompt_message, known_sessions, session_id)
+            mentioned_session = (
+                detect_mentioned_session(prompt_message, known_sessions, session_id)
+                if ctx_gate["allow_past_summaries"] else None
+            )
             if mentioned_session:
                 summary = get_summary_for_session(mentioned_session)
                 if summary:
@@ -1668,7 +1696,13 @@ def _prepare_prompt_sync(session_id: str, prompt_message: str, measure_tokens=No
     # must not be shaped by it (or see its contents echoed back).
     style_profile = "" if is_guest else get_style_profile()
 
-    current_session_summary = "" if is_fresh_session_window else (get_current_session_summary(session_id) or "")
+    current_session_summary = (
+        get_recent_rolling_summary(
+            session_id,
+            max_age_seconds=ctx_gate["rolling_max_age_sec"],
+            now_dt=cur_dt,
+        ) if (not is_fresh_session_window and ctx_gate["allow_rolling_summary"]) else ""
+    )
 
     # 3. Assess context sufficiency via Laya typed decisions BEFORE attaching static links.
     # The judge must see EVERYTHING the model is allowed to answer from
@@ -1705,7 +1739,7 @@ def _prepare_prompt_sync(session_id: str, prompt_message: str, measure_tokens=No
     # Passed to get_system_prompt() as its own block. Previously it was appended
     # to personal_context, which wrapped it in the "style-only excerpts from other
     # people's chats, never copy" framing and stopped the no-context rule firing.
-    important_links = get_important_links() if not is_guest else ""
+    important_links = get_important_links() if ctx_gate["allow_links"] else ""
 
     system_prompt = get_system_prompt(
         mode,
@@ -1733,12 +1767,21 @@ def _prepare_prompt_sync(session_id: str, prompt_message: str, measure_tokens=No
 
     history_chars = sum(len(h["content"]) for h in history)
     debug_log(
+        f"[context_gate] bucket={ctx_gate['cur_bucket']} fresh={ctx_gate['is_fresh_burst']} "
+        f"reason={ctx_gate['burst_reason']} dropped_stale={ctx_gate['dropped_stale_turns']} "
+        f"scope={ctx_gate['memory_scope']}({ctx_gate['memory_scope_confidence']:.2f}) "
+        f"laya={not ctx_gate['used_fallback']} allow_rolling={ctx_gate['allow_rolling_summary']} "
+        f"allow_rag={ctx_gate['allow_personal_rag']} allow_links={ctx_gate['allow_links']}"
+    )
+    debug_log(
         "[DEBUG prompt sizes] "
         f"personal_context={len(personal_context)} chars (~{_est_tokens(personal_context)} tok) | "
         f"reference_context={len(reference_context)} chars (~{_est_tokens(reference_context)} tok) | "
         f"session_summaries_text={len(session_summaries_text)} chars (~{_est_tokens(session_summaries_text)} tok) | "
+        f"current_session_summary={len(current_session_summary)} chars (~{_est_tokens(current_session_summary)} tok) | "
         f"referenced_session_context={len(referenced_session_context)} chars (~{_est_tokens(referenced_session_context)} tok) | "
         f"style_profile={len(style_profile)} chars (~{_est_tokens(style_profile)} tok) | "
+        f"important_links={len(important_links)} chars | "
         f"history={history_chars} chars (~{int(history_chars / CHARS_PER_TOKEN_ESTIMATE)} tok, {len(history)} turns) | "
         f"system_prompt_total={len(system_prompt)} chars (~{_est_tokens(system_prompt)} tok) | "
         f"prompt_message={len(prompt_message)} chars (~{_est_tokens(prompt_message)} tok)"
@@ -1759,6 +1802,8 @@ def _prepare_prompt_sync(session_id: str, prompt_message: str, measure_tokens=No
         dynamic_parts.append(few_shot_block)
     if time_note_str and ENABLE_TIME_NOTE:
         dynamic_parts.append(time_note_str)
+    if ctx_gate.get("temporal_directive"):
+        dynamic_parts.append(ctx_gate["temporal_directive"])
     if structured_plan and ENABLE_STRUCTURED_PLAN:
         dynamic_parts.append(structured_plan)
     dynamic_context_str = "\n\n".join(dynamic_parts)
@@ -2404,7 +2449,7 @@ async def debug_trigger_followup(key_info: dict = Depends(verify_api_key)):
 # no sufficiency-log record.
 COT_TRIGGER_HEADER = "X-CoT-Activate"
 COT_TRIGGER_VALUE = "diagnostic-replay"
-COT_NUM_PREDICT = 700
+COT_NUM_PREDICT = 320
 COT_NOTE = ("model's self-reported reasoning — NOT verified to reflect its "
             "actual internal process; diagnostic signal only")
 # Format rules live in the SYSTEM position (appended post-trim in chat_cot),
@@ -2414,23 +2459,9 @@ COT_NOTE = ("model's self-reported reasoning — NOT verified to reflect its "
 # system prompt so it never displaces the style profile's last-position
 # advantage and never eats RAG context via the trim cascade.
 COT_INSTRUCTION = (
-    "[DIAGNOSTIC REASONING MODE — this turn only]\n"
-    "Output STRICTLY two blocks and nothing else:\n"
-    "<reasoning>\n"
-    "brief analysis (2-4 sentences): what the user's message actually "
-    "means, which context above matters, what the reply should accomplish\n"
-    "</reasoning>\n"
-    "<reply>\n"
-    "your actual reply — in your normal chat voice exactly (casual, "
-    "contractions, same length and tone as a regular reply), as if the "
-    "reasoning above didn't exist\n"
-    "</reply>\n"
-    "IMPORTANT: the history above contains plain-text replies from earlier "
-    "normal-mode turns — that pattern does NOT apply to this turn. Your "
-    "output MUST begin with <reasoning> and the wrapper is MANDATORY even "
-    "for short casual replies: NEVER skip the tags, NEVER reply in plain "
-    "text, ALWAYS continue to the <reply> block after </reasoning>, and "
-    "your output MUST always END with the closing </reply> tag.")
+    "[FORMAT: Write brief thoughts inside <reasoning>...</reasoning>, then close </reasoning> "
+    "and write your actual reply inside <reply>...</reply>.]"
+)
 
 
 def _parse_cot_output(raw: str):
@@ -2529,12 +2560,26 @@ async def chat_cot(payload: CotRequest, request: Request,
         _prepare_prompt_sync, session_id, message,
         _measure_prompt_tokens_sync, history_override, False, COT_NUM_PREDICT)
 
-    # Attach CoT instructions specifically to the final user prompt turn
+    if not payload.replay:
+        record_user_activity(session_id)
+
+    # User-turn placement is required for Bolt-E4B to close </reasoning> and emit <reply>
     if prep["messages"] and prep["messages"][-1]["role"] == "user":
         prep["messages"][-1]["content"] += "\n\n" + COT_INSTRUCTION
 
     t0 = time.time()
-    raw = await _call_npu_once(prep["messages"], num_predict=COT_NUM_PREDICT, is_cot=True)
+    raw = await _call_npu_once(
+        prep["messages"],
+        num_predict=COT_NUM_PREDICT,
+        is_cot=True,
+        options={
+            "temperature": 0.50,
+            "top_p": 0.90,
+            "repeat_penalty": 1.10,
+            "repetition_penalty": 1.10,
+            "no_repeat_ngram_size": 3,
+        },
+    )
     duration_s = round(time.time() - t0, 1)
 
     reasoning, reply = _parse_cot_output(raw)

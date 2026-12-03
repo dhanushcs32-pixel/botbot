@@ -489,58 +489,54 @@ def _jaccard_similarity(s1: str, s2: str) -> float:
 
 def filter_clean_history(
     turns: list[dict],
-    max_assistant_turns: int = 3,
-    max_user_turns: int = 10
+    max_assistant_turns: int = 8,
+    max_user_turns: int = 8
 ) -> list[dict]:
     """
-    Filters out stock/corrupted assistant turns and near-duplicate turns from history,
-    capping sent assistant history to at most `max_assistant_turns` (default 3 clean turns)
-    so small models are never poisoned by repetitive historical loops, while retaining
-    up to `max_user_turns` (default 10 user turns) so conversational backstory is preserved.
+    Preserves clean, unbroken user<->assistant exchange pairs so history never leaves
+    orphaned user turns that merge together in strict alternating chat templates (Gemma 4).
+    Drops an exchange pair only if its assistant reply is a stock attractor or a long
+    near-verbatim duplicate (> 20 chars, Jaccard > 0.85).
     """
     if not turns:
         return []
 
-    # 1. First deduplicate identical/near-identical consecutive assistant turns
-    turns = deduplicate_assistant_turns(turns)
-
-    # 2. Filter out stock phrases and near-duplicate assistant turns from the end backwards
-    kept_turns = []
-    seen_assistant_replies = []
-    assistant_count = 0
-    user_count = 0
-
-    for turn in reversed(turns):
-        role = turn.get("role")
-        content = turn.get("content", "")
-
-        if role == "assistant":
-            # Check stock phrase regex
-            if STOCK_REGEX.search(content):
-                continue
-
-            # Check cross-turn repetition with already kept assistant turns (> 0.50 Jaccard overlap)
-            is_dup = False
-            for seen in seen_assistant_replies:
-                if _jaccard_similarity(content, seen) > 0.50:
-                    is_dup = True
-                    break
-            if is_dup:
-                continue
-
-            if assistant_count >= max_assistant_turns:
-                continue
-
-            assistant_count += 1
-            seen_assistant_replies.append(content)
-            kept_turns.append(turn)
+    exchanges: list[list[dict]] = []
+    i = 0
+    n = len(turns)
+    while i < n:
+        cur = turns[i]
+        if cur.get("role") == "user" and (i + 1) < n and turns[i + 1].get("role") == "assistant":
+            exchanges.append([cur, turns[i + 1]])
+            i += 2
         else:
-            if user_count >= max_user_turns:
-                continue
-            user_count += 1
-            kept_turns.append(turn)
+            exchanges.append([cur])
+            i += 1
 
-    kept_turns.reverse()
+    max_pairs = max(1, min(max_assistant_turns, max_user_turns))
+    kept_exchanges: list[list[dict]] = []
+    seen_long_replies: list[str] = []
+
+    for ex in reversed(exchanges):
+        a_turn = next((t for t in ex if t.get("role") == "assistant"), None)
+        if a_turn is not None:
+            content = (a_turn.get("content") or "").strip()
+            norm_c = content.replace("\u2019", "'").replace("\u2018", "'")
+            if STOCK_REGEX.search(norm_c):
+                continue
+            if len(content) > 20 and any(_jaccard_similarity(content, prev) > 0.85 for prev in seen_long_replies):
+                continue
+            if len(content) > 20:
+                seen_long_replies.append(content)
+
+        kept_exchanges.append(ex)
+        if len(kept_exchanges) >= max_pairs:
+            break
+
+    kept_exchanges.reverse()
+    kept_turns: list[dict] = []
+    for ex in kept_exchanges:
+        kept_turns.extend(ex)
     return kept_turns
 
 
@@ -585,13 +581,19 @@ def _drop_contaminated_assistant_turns(turns: list[dict]) -> list[dict]:
         return turns
 
     cleaned = []
-    for t in turns:
+    i = 0
+    while i < len(turns):
+        t = turns[i]
         if t.get("role") == "assistant":
             raw_c = (t.get("content") or "")
             norm_c = raw_c.replace("\u2019", "'").replace("\u2018", "'")
             if STOCK_REGEX.search(norm_c):
+                if cleaned and cleaned[-1].get("role") == "user":
+                    cleaned.pop()
+                i += 1
                 continue
         cleaned.append(t)
+        i += 1
     return cleaned
 
 
@@ -663,7 +665,7 @@ def get_recent_history(session_id: str, limit: int = 40, max_tokens: int = 2200,
     turns = [{"role": role, "content": content, "timestamp": ts} for role, content, ts in selected]
     turns = _trim_history_at_session_gap(turns, max_gap_hours=max_gap_hours, now_dt=now_dt)
     turns = _drop_contaminated_assistant_turns(turns)
-    return filter_clean_history(turns, max_assistant_turns=6)
+    return filter_clean_history(turns, max_assistant_turns=8, max_user_turns=8)
 
 
 def get_full_session_history(session_id: str, limit: int = 200) -> list[dict]:
@@ -805,6 +807,34 @@ def get_current_session_summary(session_id: str) -> str | None:
     if not rows:
         return None
     return "\n\n".join(r[0] for r in rows)
+
+
+def get_recent_rolling_summary(
+    session_id: str,
+    max_age_seconds: float = 5400.0,
+    now_dt: Optional[datetime] = None,
+) -> str:
+    """
+    Returns ONLY rolling summary chunks updated within max_age_seconds of now_dt,
+    preventing stale multi-day summaries from leaking into fresh conversations.
+    """
+    if max_age_seconds <= 0:
+        return ""
+    from time_utils import parse_timestamp_safe
+    ref_now = now_dt.astimezone(timezone.utc) if now_dt else datetime.now(timezone.utc)
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT summary, updated_at FROM rolling_summaries WHERE session_id = ? ORDER BY chunk_index ASC",
+            (session_id,)
+        )
+        rows = cursor.fetchall()
+    fresh = []
+    for summary_text, updated_at in rows:
+        ts = parse_timestamp_safe(updated_at)
+        if ts is not None and (ref_now - ts).total_seconds() <= max_age_seconds:
+            fresh.append(summary_text)
+    return "\n\n".join(fresh)
 
 
 def _get_latest_chunk(session_id: str):

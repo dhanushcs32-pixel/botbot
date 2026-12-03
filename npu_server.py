@@ -265,6 +265,8 @@ def _normalize_vlm_messages(messages: List[Dict[str, str]]) -> List[Dict[str, st
     if sys_parts:
         normalized.append({"role": "system", "content": "\n\n".join(sys_parts)})
     normalized.extend(conv)
+    roles_summary = [m["role"][0] for m in normalized]
+    print(f"[vlm_turns] normalized={len(normalized)} roles={''.join(roles_summary)}")
     return normalized
 
 

@@ -688,3 +688,101 @@ def assess_context_sufficiency(
         "latency_ms": round(dur_ms, 2),
         "used_fallback": False,
     }
+
+
+# ---------------------------------------------------------------------------
+# Typed Decision Helper 4: Temporal Conversation Boundary & Memory Scope
+# ---------------------------------------------------------------------------
+
+def decide_temporal_memory_scope(
+    user_message: str,
+    recent_turns: Optional[List[Dict[str, Any]]] = None,
+    gap_seconds: Optional[float] = None,
+    cur_bucket: str = "",
+    prev_bucket: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Single-pass CPU typed decision deciding:
+      1. boundary: continue_thread vs fresh_start
+      2. memory_scope: present_only | recall_past_chat | personal_archive | saved_links
+    Zero hardcoded phrase regexes; fails open cleanly to timestamp math if Laya is offline.
+    """
+    t0 = time.perf_counter()
+    model = get_laya_model()
+    if model is None:
+        return {
+            "boundary": "continue_thread",
+            "boundary_confidence": 0.0,
+            "memory_scope": "present_only",
+            "memory_scope_confidence": 0.0,
+            "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+            "used_fallback": True,
+        }
+
+    if gap_seconds is None:
+        gap_txt = "no prior messages"
+    elif gap_seconds < 120:
+        gap_txt = "just now"
+    elif gap_seconds < 3600:
+        gap_txt = f"{int(gap_seconds // 60)} minutes ago"
+    else:
+        gap_txt = f"{gap_seconds / 3600.0:.1f} hours ago"
+
+    state_parts = [f"Current time of day: {cur_bucket or 'unknown'}. Last message was {gap_txt}."]
+    if prev_bucket and prev_bucket != cur_bucket:
+        state_parts.append(f"Previous message was during {prev_bucket}.")
+    if recent_turns:
+        hist_lines = []
+        for t in recent_turns[-4:]:
+            role = t.get("role", "user")
+            content = (t.get("content") or "").strip().replace("\n", " ")[:160]
+            if content:
+                hist_lines.append(f"{role}: {content}")
+        if hist_lines:
+            state_parts.append("Recent turns:\n" + "\n".join(hist_lines))
+    state_parts.append(f"New user message: {(user_message or '').strip()}")
+    state_text = "\n".join(state_parts)
+
+    questions = {
+        "boundary": {
+            "type": "choice",
+            "instructions": "Does the new user message continue the previous turns or start a fresh check-in/new topic?",
+            "criteria": {
+                "continue_thread": "Directly replies to, follows up on, or continues the topic of the previous turns.",
+                "fresh_start": "A fresh greeting, check-in, or unrelated new conversation after a pause.",
+            },
+        },
+        "memory_scope": {
+            "type": "choice",
+            "instructions": "Which memory source is needed to answer the new user message?",
+            "criteria": {
+                "present_only": "Normal live conversation, venting, check-in, or question answerable from the current chat alone.",
+                "recall_past_chat": "Explicitly asks to recall, summarize, or continue an earlier conversation with the assistant.",
+                "personal_archive": "Explicitly asks to look up past WhatsApp/Instagram chats, notes, journals, or specific past dates.",
+                "saved_links": "Explicitly asks for a saved URL, link, bookmark, or portal.",
+            },
+        },
+    }
+
+    raw = _predict_raw(model, state_text, questions, max_len=256)
+    dur_ms = round((time.perf_counter() - t0) * 1000, 2)
+    if not raw or "answers" not in raw:
+        return {
+            "boundary": "continue_thread",
+            "boundary_confidence": 0.0,
+            "memory_scope": "present_only",
+            "memory_scope_confidence": 0.0,
+            "latency_ms": dur_ms,
+            "used_fallback": True,
+        }
+
+    b_ans = raw["answers"].get("boundary", {})
+    m_ans = raw["answers"].get("memory_scope", {})
+    return {
+        "boundary": b_ans.get("choice", "continue_thread"),
+        "boundary_confidence": round(_get_confidence(b_ans, 0.5), 3),
+        "memory_scope": m_ans.get("choice", "present_only"),
+        "memory_scope_confidence": round(_get_confidence(m_ans, 0.5), 3),
+        "latency_ms": dur_ms,
+        "used_fallback": False,
+    }

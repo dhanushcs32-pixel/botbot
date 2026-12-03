@@ -442,46 +442,46 @@ SAMPLING_PROFILES = {
     "casual": {
         "temperature": 0.60,
         "top_p": 0.90,
-        "top_k": 20,
-        "repeat_penalty": 1.08,
-        "repetition_penalty": 1.08,
-        "no_repeat_ngram_size": 3,
-        "num_predict": 90,
-    },
-    "playful": {
-        "temperature": 0.70,
-        "top_p": 0.92,
         "top_k": 25,
         "repeat_penalty": 1.08,
         "repetition_penalty": 1.08,
         "no_repeat_ngram_size": 3,
-        "num_predict": 90,
+        "num_predict": 220,
     },
-    "supportive": {
-        "temperature": 0.50,
-        "top_p": 0.88,
-        "top_k": 20,
-        "repeat_penalty": 1.10,
-        "repetition_penalty": 1.10,
-        "no_repeat_ngram_size": 3,
-        "num_predict": 110,
-    },
-    "short": {
-        "temperature": 0.45,
-        "top_p": 0.85,
-        "top_k": 15,
+    "playful": {
+        "temperature": 0.70,
+        "top_p": 0.92,
+        "top_k": 30,
         "repeat_penalty": 1.08,
         "repetition_penalty": 1.08,
         "no_repeat_ngram_size": 3,
-        "num_predict": 50,
+        "num_predict": 220,
+    },
+    "supportive": {
+        "temperature": 0.55,
+        "top_p": 0.90,
+        "top_k": 25,
+        "repeat_penalty": 1.08,
+        "repetition_penalty": 1.08,
+        "no_repeat_ngram_size": 3,
+        "num_predict": 256,
+    },
+    "short": {
+        "temperature": 0.55,
+        "top_p": 0.90,
+        "top_k": 25,
+        "repeat_penalty": 1.08,
+        "repetition_penalty": 1.08,
+        "no_repeat_ngram_size": 3,
+        "num_predict": 160,
     },
 }
 
 
 DEPTH_TOKEN_BUDGETS = {
-    "brief": 80,
-    "medium": 165,
-    "deep": 250,
+    "brief": 160,
+    "medium": 220,
+    "deep": 280,
 }
 
 
@@ -545,7 +545,7 @@ EMOTIONAL_UNDERSTANDING_INSTRUCTION = """
 Read the emotional undertone naturally — match the user's energy with warmth, calm, or playfulness, responding the way a close friend who truly understands would.
 """
 
-USER_NAME = "Dhanush"  # update this if the user's name changes
+USER_NAME = os.getenv("BOTBOT_USER_NAME", "Dhanush")
 IMPORTANT_LINKS_MAX_CHARS = 4000
 
 
@@ -738,7 +738,7 @@ def get_system_prompt(mode: str, personal_context: str = "", style_profile: str 
 # Structured Positive Plan (Phase 4)
 # ----------------------------------------------------------------
 
-ENABLE_STRUCTURED_PLAN = os.environ.get("ENABLE_STRUCTURED_PLAN", "1").lower() in ("1", "true", "yes")
+ENABLE_STRUCTURED_PLAN = os.environ.get("ENABLE_STRUCTURED_PLAN", "0").lower() in ("1", "true", "yes")
 
 
 def extract_message_focus(message: str) -> str:
