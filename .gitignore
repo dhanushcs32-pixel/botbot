@@ -29,10 +29,23 @@ memory.db.bak*
 # Models, Caches, & Stores
 chroma_store/
 .npu_cache/
+ov_npu_cache*/
 lora_adapter/
 old 7b LoRa/
 qwen-4b-int4-ov/
+bolt-e4b-int4-cw-ov/
+*.gguf
+llama-bin/
+llama.cpp/
 __pycache__/
+
+# Temp, Backups, & Artifacts
+audit_pack/
+scratch/
+*.bak
+*.csv
+*.patch
+*.iml
 
 # Dependencies & Project Meta
 requirements.txt
