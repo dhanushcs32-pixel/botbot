@@ -1,10 +1,12 @@
 """
-context_gate.py — Pure Timestamp + Single-Pass Laya Temporal Context Gate
+context_gate.py — Timestamp Burst Slicer + Laya Message-Type Tagger
 
-Zero hardcoded phrase regexes.
-Uses real elapsed timestamps (IST) + a single CPU Laya forward pass
-(boundary + memory_scope + mode) to scope memory and emit delta-only
-time tags on the user turn so messages[0] stays 100% static.
+Laya ONLY tags:
+  1. mode: conversational | supportive | guidance
+  2. boundary: continue_thread | fresh_start (for moderate pauses >= 30m)
+
+Memory/retrieval decisions (personal chats, past sessions, images, links, docs)
+belong to Nemotron Bolt-E4B via native tool calls (tools_runtime.py).
 """
 
 import os
@@ -19,14 +21,13 @@ from time_utils import (
     human_gap,
     parse_timestamp_safe,
 )
+from tools_runtime import ENABLE_NATIVE_TOOLS
 
 MIN_FRESH_GAP_SEC = float(os.getenv("BOTBOT_MIN_FRESH_GAP_SEC", str(30 * 60)))
 BUCKET_SHIFT_GAP_SEC = float(os.getenv("BOTBOT_BUCKET_SHIFT_GAP_SEC", str(45 * 60)))
 INTERNAL_BURST_GAP_SEC = float(os.getenv("BOTBOT_INTERNAL_BURST_GAP_SEC", str(90 * 60)))
 HARD_BURST_BREAK_SEC = float(os.getenv("BOTBOT_HARD_BURST_BREAK_SEC", str(150 * 60)))
-EXPLICIT_RECALL_WINDOW_SEC = float(os.getenv("BOTBOT_RECALL_WINDOW_SEC", str(6 * 3600)))
 ROLLING_SUMMARY_MAX_AGE_SEC = float(os.getenv("BOTBOT_ROLLING_MAX_AGE_SEC", str(90 * 60)))
-RECALL_SUMMARY_MAX_AGE_SEC = float(os.getenv("BOTBOT_RECALL_SUMMARY_AGE_SEC", str(24 * 3600)))
 
 _SESSION_BURST_FLOOR: Dict[str, float] = {}
 
@@ -101,7 +102,6 @@ def slice_present_conversation(
             "dropped_stale_turns": len(turns),
         }
 
-    max_internal_gap = EXPLICIT_RECALL_WINDOW_SEC if explicit_recall else INTERNAL_BURST_GAP_SEC
     keep_from = 0
     for idx in range(len(scoped) - 1, 0, -1):
         t_curr = parse_timestamp_safe(scoped[idx].get("timestamp"))
@@ -111,7 +111,7 @@ def slice_present_conversation(
         delta = (t_curr - t_prev).total_seconds()
         b_curr = _local_bucket(scoped[idx].get("timestamp"))
         b_prev = _local_bucket(scoped[idx - 1].get("timestamp"))
-        if delta >= max_internal_gap:
+        if delta >= INTERNAL_BURST_GAP_SEC:
             keep_from = idx
             break
         if not explicit_recall and b_curr != b_prev and delta >= BUCKET_SHIFT_GAP_SEC:
@@ -125,7 +125,7 @@ def slice_present_conversation(
         leading_dropped += 1
     return active, {
         "is_fresh_burst": len(active) == 0,
-        "reason": "explicit_recall_window" if explicit_recall else "active_burst",
+        "reason": "active_burst",
         "gap_from_last_sec": round(gap_from_last, 1),
         "cur_bucket": cur_bucket,
         "prev_bucket": prev_bucket,
@@ -140,8 +140,6 @@ def _build_delta_time_prefix(
     gap_sec: Optional[float],
     is_fresh_burst: bool,
 ) -> str:
-    """Emits a compact time tag ONLY on new burst, time-of-day shift, or >=15m gap.
-    Rapid back-and-forth turns (<15m, same bucket) emit zero time tokens."""
     day_bucket = f"{cur_dt.strftime('%a')} {cur_bucket}"
     if is_fresh_burst:
         if gap_sec is not None and gap_sec >= 86400:
@@ -177,7 +175,7 @@ def decide_context_scope(
     prev_bucket = slice_meta.get("prev_bucket")
     bucket_changed = prev_bucket is not None and prev_bucket != cur_bucket
 
-    # Single-pass Laya CPU call: boundary + memory_scope + behavioral mode
+    # Laya acts strictly as message-type + burst-boundary tagger (zero RAG/memory orchestration)
     laya_dec = decide_temporal_memory_scope(
         user_message=msg,
         recent_turns=active_history[-4:] if active_history else raw_history[-4:],
@@ -187,67 +185,37 @@ def decide_context_scope(
     )
     boundary = laya_dec["boundary"]
     boundary_conf = laya_dec["boundary_confidence"]
-    memory_scope = laya_dec["memory_scope"]
-    scope_conf = laya_dec["memory_scope_confidence"]
     laya_mode = laya_dec.get("mode", "conversational")
     laya_mode_conf = laya_dec.get("mode_confidence", 0.5)
     laya_mode_probs = laya_dec.get("mode_probabilities", {laya_mode: laya_mode_conf})
     used_fallback = laya_dec["used_fallback"]
 
-    # Pure structural guard (zero phrase lists): 1-2 word non-questions (e.g. "Uhh alr", "Hi")
-    # cannot be explicit cross-session/archive lookup queries.
-    word_count = len(msg.split())
-    if memory_scope != "present_only":
-        if word_count <= 2 and "?" not in msg:
-            memory_scope = "present_only"
-        else:
-            m_probs = laya_dec.get("memory_scope_probabilities") or {}
-            p_present = float(m_probs.get("present_only", 0.0))
-            if scope_conf < 0.50 or (p_present > 0.0 and scope_conf < p_present + 0.10):
-                memory_scope = "present_only"
+    is_fresh_burst = slice_meta["is_fresh_burst"]
+    burst_reason = slice_meta["reason"]
 
-    is_recall = (memory_scope == "recall_past_chat")
-    if is_recall and slice_meta["dropped_stale_turns"] > 0:
-        active_history, slice_meta = slice_present_conversation(
-            raw_history, now=cur_dt, session_id=session_id, explicit_recall=True
-        )
-        is_fresh_burst = len(active_history) == 0
-        burst_reason = "laya_recall_past_chat"
-    else:
-        is_fresh_burst = slice_meta["is_fresh_burst"]
-        burst_reason = slice_meta["reason"]
+    if not is_fresh_burst and gap_sec is not None:
+        if bucket_changed and gap_sec >= BUCKET_SHIFT_GAP_SEC:
+            if used_fallback or not (boundary == "continue_thread" and boundary_conf >= 0.70):
+                is_fresh_burst = True
+                burst_reason = f"bucket_shift:{prev_bucket}->{cur_bucket}"
+        elif gap_sec >= MIN_FRESH_GAP_SEC and not used_fallback:
+            if boundary == "fresh_start" and boundary_conf >= 0.65:
+                is_fresh_burst = True
+                burst_reason = f"laya_fresh_start({boundary_conf:.2f})"
 
-        if not is_fresh_burst and gap_sec is not None:
-            if bucket_changed and gap_sec >= BUCKET_SHIFT_GAP_SEC:
-                if used_fallback or not (boundary == "continue_thread" and boundary_conf >= 0.70):
-                    is_fresh_burst = True
-                    burst_reason = f"bucket_shift:{prev_bucket}->{cur_bucket}"
-            elif gap_sec >= MIN_FRESH_GAP_SEC and not used_fallback:
-                if boundary == "fresh_start" and boundary_conf >= 0.65:
-                    is_fresh_burst = True
-                    burst_reason = f"laya_fresh_start({boundary_conf:.2f})"
+    if is_fresh_burst:
+        slice_meta["dropped_stale_turns"] = len(raw_history)
+        active_history = []
+        if session_id:
+            _SESSION_BURST_FLOOR[session_id] = cur_utc.timestamp() - 1.0
 
-        if is_fresh_burst:
-            slice_meta["dropped_stale_turns"] = len(raw_history)
-            active_history = []
-            if session_id:
-                _SESSION_BURST_FLOOR[session_id] = cur_utc.timestamp() - 1.0
-
-    if is_recall:
-        allow_rolling_summary = True
-        rolling_max_age_sec = RECALL_SUMMARY_MAX_AGE_SEC
-    elif (not is_fresh_burst) and len(active_history) >= 12:
+    # With native tool calling enabled, Nemotron decides via tools — never pre-dump memory
+    native_tools_active = ENABLE_NATIVE_TOOLS and (not is_guest)
+    allow_rolling_summary = False
+    rolling_max_age_sec = 0.0
+    if (not native_tools_active) and (not is_fresh_burst) and len(active_history) >= 12:
         allow_rolling_summary = True
         rolling_max_age_sec = ROLLING_SUMMARY_MAX_AGE_SEC
-    else:
-        allow_rolling_summary = False
-        rolling_max_age_sec = 0.0
-
-    allow_past_summaries = (not is_guest) and is_recall
-    allow_personal_rag = (not is_guest) and (
-        memory_scope == "personal_archive" or (used_fallback and has_date_ref)
-    )
-    allow_links = (not is_guest) and (memory_scope == "saved_links")
 
     user_time_prefix = _build_delta_time_prefix(
         cur_dt=cur_dt,
@@ -264,8 +232,8 @@ def decide_context_scope(
         "gap_from_last_sec": gap_sec,
         "dropped_stale_turns": slice_meta["dropped_stale_turns"],
         "burst_reason": burst_reason,
-        "memory_scope": memory_scope,
-        "memory_scope_confidence": scope_conf,
+        "memory_scope": "model_tools" if native_tools_active else "present_only",
+        "memory_scope_confidence": laya_mode_conf,
         "boundary": boundary,
         "boundary_confidence": boundary_conf,
         "mode": laya_mode,
@@ -275,9 +243,10 @@ def decide_context_scope(
         "used_fallback": used_fallback,
         "allow_rolling_summary": allow_rolling_summary,
         "rolling_max_age_sec": rolling_max_age_sec,
-        "allow_past_summaries": allow_past_summaries,
-        "allow_personal_rag": allow_personal_rag,
-        "allow_links": allow_links,
-        "temporal_directive": "",       # kept empty so messages[0] stays 100% static
+        "allow_past_summaries": False,
+        "allow_personal_rag": False,
+        "allow_links": False,
+        "native_tools_active": native_tools_active,
+        "temporal_directive": "",
         "user_time_prefix": user_time_prefix,
     }

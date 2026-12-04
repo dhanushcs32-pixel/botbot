@@ -692,7 +692,7 @@ def assess_context_sufficiency(
 
 
 # ---------------------------------------------------------------------------
-# Typed Decision Helper 4: Temporal Conversation Boundary & Memory Scope
+# Typed Decision Helper 4: Lightweight Message-Type & Burst Boundary Tagger
 # ---------------------------------------------------------------------------
 
 def decide_temporal_memory_scope(
@@ -703,10 +703,9 @@ def decide_temporal_memory_scope(
     prev_bucket: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Single-pass CPU typed decision deciding:
-      1. boundary: continue_thread vs fresh_start
-      2. memory_scope: present_only | recall_past_chat | personal_archive | saved_links
-    Zero hardcoded phrase regexes; fails open cleanly to timestamp math if Laya is offline.
+    Lightweight CPU tagger: classifies ONLY message type (mode) and conversation
+    burst boundary. Does NOT orchestrate RAG, summaries, images, or links —
+    Nemotron Bolt-E4B decides those via native tool calls.
     """
     t0 = time.perf_counter()
     model = get_laya_model()
@@ -716,7 +715,8 @@ def decide_temporal_memory_scope(
             "boundary": "continue_thread",
             "boundary_confidence": 0.0,
             "memory_scope": "present_only",
-            "memory_scope_confidence": 0.0,
+            "memory_scope_confidence": 1.0,
+            "memory_scope_probabilities": {"present_only": 1.0},
             "mode": h_mode,
             "mode_confidence": 1.0,
             "mode_probabilities": {h_mode: 1.0},
@@ -757,19 +757,9 @@ def decide_temporal_memory_scope(
                 "fresh_start": "A fresh greeting, check-in, or unrelated new conversation after a pause.",
             },
         },
-        "memory_scope": {
-            "type": "choice",
-            "instructions": "Does the new user message explicitly ask to look up older stored memory, or is it normal present-moment chat?",
-            "criteria": {
-                "present_only": "Normal live chat, short reactions, acknowledgments, greetings, venting, or continuing the current exchange.",
-                "recall_past_chat": "Explicitly asks to remember, summarize, or look back at an older past session from earlier or yesterday.",
-                "personal_archive": "Explicitly asks to search past WhatsApp/Instagram chats, personal notes, journals, or specific past dates.",
-                "saved_links": "Explicitly asks for a saved URL, link, bookmark, or portal.",
-            },
-        },
         "mode": {
             "type": "choice",
-            "instructions": "What conversational mode best fits this user message?",
+            "instructions": "What message type best fits this user message?",
             "criteria": {
                 "conversational": "Casual talk, greetings, banter, or friendly chat.",
                 "supportive": "Emotional distress, pain, sadness, anxiety, or feeling overwhelmed.",
@@ -786,7 +776,8 @@ def decide_temporal_memory_scope(
             "boundary": "continue_thread",
             "boundary_confidence": 0.0,
             "memory_scope": "present_only",
-            "memory_scope_confidence": 0.0,
+            "memory_scope_confidence": 1.0,
+            "memory_scope_probabilities": {"present_only": 1.0},
             "mode": h_mode,
             "mode_confidence": 1.0,
             "mode_probabilities": {h_mode: 1.0},
@@ -795,16 +786,15 @@ def decide_temporal_memory_scope(
         }
 
     b_ans = raw["answers"].get("boundary", {})
-    m_ans = raw["answers"].get("memory_scope", {})
     mode_ans = raw["answers"].get("mode", {})
     mode_choice = mode_ans.get("choice", _heuristic_classify_mode(user_message))
     mode_conf = round(_get_confidence(mode_ans, 0.5), 3)
     return {
         "boundary": b_ans.get("choice", "continue_thread"),
         "boundary_confidence": round(_get_confidence(b_ans, 0.5), 3),
-        "memory_scope": m_ans.get("choice", "present_only"),
-        "memory_scope_confidence": round(_get_confidence(m_ans, 0.5), 3),
-        "memory_scope_probabilities": m_ans.get("probabilities", {}),
+        "memory_scope": "present_only",
+        "memory_scope_confidence": 1.0,
+        "memory_scope_probabilities": {"present_only": 1.0},
         "mode": mode_choice,
         "mode_confidence": mode_conf,
         "mode_probabilities": mode_ans.get("probabilities", {mode_choice: mode_conf}),

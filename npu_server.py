@@ -237,34 +237,73 @@ def _should_use_conversational_mode(messages: List[Dict[str, str]], opts: Dict[s
     return False
 
 
-def _normalize_vlm_messages(messages: List[Dict[str, str]]) -> List[Dict[str, str]]:
-    """Normalizes message list for Gemma 4 / Bolt-E4B chat templates:
-    1. Folds mid-conversation system blocks (e.g. main.py's dynamic time/strategy/plan
-       system message) into a single leading system message so the Jinja template never
-       errors or emits mid-chat <|turn>system tags.
-    2. Merges consecutive same-role turns (user+user or assistant+assistant) so turn
-       alternation stays valid after history filtering or proactive messages."""
-    sys_parts: List[str] = []
-    conv: List[Dict[str, str]] = []
-    for msg in messages:
-        role = (msg.get("role") or "user").strip().lower()
-        content = (msg.get("content") or "").strip()
-        if not content:
-            continue
-        if role == "system":
-            sys_parts.append(content)
-            continue
-        if role == "model":
-            role = "assistant"
-        if conv and conv[-1]["role"] == role:
-            conv[-1]["content"] = f"{conv[-1]['content']}\n\n{content}"
-        else:
-            conv.append({"role": role, "content": content})
+_hf_tokenizer = None
+_hf_tokenizer_path = None
 
-    while conv and conv[0]["role"] == "assistant":
+
+def _get_hf_tokenizer():
+    """Lazily loads HF AutoTokenizer for exact Gemma 4 tool-calling chat templates."""
+    global _hf_tokenizer, _hf_tokenizer_path
+    target = loaded_model_path if loaded_model_path else MODEL_DIR
+    if _hf_tokenizer is not None and _hf_tokenizer_path == target:
+        return _hf_tokenizer
+    try:
+        from transformers import AutoTokenizer
+        _hf_tokenizer = AutoTokenizer.from_pretrained(target)
+        _hf_tokenizer_path = target
+        print(f"[template] Loaded HF AutoTokenizer from '{target}' for native tool templates.")
+        return _hf_tokenizer
+    except Exception as e:
+        print(f"[template] HF AutoTokenizer unavailable ({e})")
+        return None
+
+
+def _normalize_vlm_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Normalizes messages for Gemma 4 / Bolt-E4B:
+      - Folds all system messages into messages[0]
+      - Preserves assistant tool_calls and role='tool' responses intact
+      - Merges consecutive plain same-role turns and drops orphaned leading assistant turns
+    """
+    sys_parts: List[str] = []
+    conv: List[Dict[str, Any]] = []
+
+    for m in messages:
+        role = m.get("role", "user")
+        content = m.get("content", "")
+        if role == "system":
+            if isinstance(content, str) and content.strip():
+                sys_parts.append(content.strip())
+            continue
+
+        if role == "tool":
+            conv.append({
+                "role": "tool",
+                "name": str(m.get("name") or "tool"),
+                "content": str(content or ""),
+            })
+            continue
+
+        if role == "assistant" and m.get("tool_calls"):
+            conv.append({
+                "role": "assistant",
+                "content": str(content or ""),
+                "tool_calls": m["tool_calls"],
+            })
+            continue
+
+        text = str(content or "").strip()
+        if not text:
+            continue
+        if conv and conv[-1]["role"] == role and not conv[-1].get("tool_calls"):
+            conv[-1]["content"] = f"{conv[-1]['content']}\n{text}"
+        else:
+            conv.append({"role": role, "content": text})
+
+    while conv and conv[0]["role"] == "assistant" and not conv[0].get("tool_calls"):
         conv.pop(0)
 
-    normalized: List[Dict[str, str]] = []
+    normalized: List[Dict[str, Any]] = []
     if sys_parts:
         normalized.append({"role": "system", "content": "\n\n".join(sys_parts)})
     normalized.extend(conv)
@@ -273,17 +312,39 @@ def _normalize_vlm_messages(messages: List[Dict[str, str]]) -> List[Dict[str, st
     return normalized
 
 
-def _format_messages(messages: List[Dict[str, str]], conversational_mode: bool = False) -> str:
-    """Applies the loaded tokenizer's chat template with Gemma 4 / ChatML fallbacks."""
+def _format_messages(
+    messages: List[Dict[str, Any]],
+    conversational_mode: bool = False,
+    enable_thinking: bool = False,
+    tools: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """Applies the loaded tokenizer's chat template with native Gemma 4 tool & thinking support."""
     tokenizer = pipe.get_tokenizer()
     if is_vlm_pipeline:
         vlm_messages = _normalize_vlm_messages(messages)
+        has_tool_turns = bool(tools) or any(
+            m.get("role") == "tool" or m.get("tool_calls") for m in vlm_messages
+        )
+        if has_tool_turns:
+            hf_tok = _get_hf_tokenizer()
+            if hf_tok is not None:
+                try:
+                    return hf_tok.apply_chat_template(
+                        vlm_messages,
+                        tools=tools or None,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                        enable_thinking=bool(enable_thinking),
+                    )
+                except Exception as e:
+                    print(f"[template] HF tool apply_chat_template failed ({e}); falling back to OV tokenizer")
+
         try:
             return tokenizer.apply_chat_template(
                 vlm_messages,
                 True,
                 extra_context={
-                    "enable_thinking": False,
+                    "enable_thinking": bool(enable_thinking),
                     "conversational_mode": conversational_mode,
                 },
             )
@@ -294,12 +355,15 @@ def _format_messages(messages: List[Dict[str, str]], conversational_mode: bool =
                 role = msg.get("role", "user")
                 if role == "assistant":
                     role = "model"
-                content = msg.get("content", "")
-                if role == "system" and conversational_mode:
-                    content = (
-                        f"{content}\n\nYou are having a spoken conversation with the user. "
-                        "Respond as briefly as possible while still addressing their questions fully."
-                    )
+                content = str(msg.get("content", ""))
+                if role == "system":
+                    if enable_thinking and not content.startswith("<|think|>"):
+                        content = f"<|think|>\n{content}"
+                    if conversational_mode:
+                        content = (
+                            f"{content}\n\nYou are having a spoken conversation with the user. "
+                            "Respond as briefly as possible while still addressing their questions fully."
+                        )
                 p += f"<|turn>{role}\n{content}<turn|>\n"
             p += "<|turn>model\n"
             return p
@@ -351,11 +415,12 @@ GPU_FALLBACK_ENABLED = False
 
 class ChatRequest(BaseModel):
     model: str
-    messages: List[Dict[str, str]]
+    messages: List[Dict[str, Any]]
     stream: Optional[bool] = False
     options: Optional[Dict[str, Any]] = None
     is_cot: Optional[bool] = False
     prefill_opener: Optional[str] = None
+    tools: Optional[List[Dict[str, Any]]] = None
 
 
 @app.on_event("startup")
@@ -501,7 +566,72 @@ async def get_gpu_pipeline():
             return None
 
 
-def _extract_reply_text(res) -> str:
+def _to_id_list(obj) -> List[int]:
+    if obj is None:
+        return []
+    if hasattr(obj, "data"):
+        obj = obj.data
+    if hasattr(obj, "tolist"):
+        obj = obj.tolist()
+    if isinstance(obj, (list, tuple)) and obj and isinstance(obj[0], (list, tuple)):
+        obj = obj[0]
+    return [int(x) for x in obj] if isinstance(obj, (list, tuple)) else []
+
+
+class _RawTokenStreamer(ov_genai.StreamerBase):
+    """Captures raw generated token IDs so Gemma 4 special tokens (<|channel>, <|tool_call>) survive decoding."""
+
+    def __init__(self):
+        super().__init__()
+        self.token_ids: List[int] = []
+
+    def write(self, token):
+        if isinstance(token, (list, tuple)):
+            self.token_ids.extend(int(t) for t in token)
+        else:
+            self.token_ids.append(int(token))
+        return ov_genai.StreamingStatus.RUNNING
+
+    def end(self):
+        return
+
+
+def _extract_reply_text(
+    res,
+    tokenizer=None,
+    prompt: str = "",
+    keep_special_tokens: bool = False,
+    captured_ids: Optional[List[int]] = None,
+) -> str:
+    if keep_special_tokens and tokenizer is not None:
+        if captured_ids:
+            try:
+                raw = tokenizer.decode(captured_ids, skip_special_tokens=False)
+                print(f"[native_raw] tokens={len(captured_ids)} len={len(raw)} preview={raw[:220]!r}")
+                return raw
+            except Exception as e:
+                print(f"[native_raw] streamer decode fallback: {e}")
+
+        if hasattr(res, "full_token_ids"):
+            try:
+                seq = _to_id_list(res.full_token_ids)
+                if seq:
+                    gen_ids = seq
+                    if prompt:
+                        try:
+                            enc = tokenizer.encode(prompt, add_special_tokens=False)
+                            p_ids = _to_id_list(getattr(enc, "input_ids", enc))
+                        except Exception:
+                            enc = tokenizer.encode(prompt)
+                            p_ids = _to_id_list(getattr(enc, "input_ids", enc))
+                        if p_ids and len(seq) >= len(p_ids) and seq[:len(p_ids)] == p_ids:
+                            gen_ids = seq[len(p_ids):]
+                    raw = tokenizer.decode(gen_ids, skip_special_tokens=False)
+                    print(f"[native_raw] full_ids={len(gen_ids)} len={len(raw)} preview={raw[:220]!r}")
+                    return raw
+            except Exception as e:
+                print(f"[native_raw] full_token_ids decode fallback: {e}")
+
     if isinstance(res, str):
         return res
     if hasattr(res, "texts") and res.texts:
@@ -509,20 +639,45 @@ def _extract_reply_text(res) -> str:
     return str(res)
 
 
-def _invoke_generate(target_pipe, prompt: str, config: ov_genai.GenerationConfig) -> str:
+def _invoke_generate(
+    target_pipe,
+    prompt: str,
+    config: ov_genai.GenerationConfig,
+    keep_special_tokens: bool = False,
+) -> str:
+    streamer = _RawTokenStreamer() if keep_special_tokens else None
     if is_vlm_pipeline:
-        res = target_pipe.generate(prompt, generation_config=config)
+        if streamer is not None:
+            res = target_pipe.generate(prompt, generation_config=config, streamer=streamer)
+        else:
+            res = target_pipe.generate(prompt, generation_config=config)
     else:
-        res = target_pipe.generate(prompt, config)
-    return _extract_reply_text(res)
+        if streamer is not None:
+            res = target_pipe.generate(prompt, config, streamer)
+        else:
+            res = target_pipe.generate(prompt, config)
+    tok = target_pipe.get_tokenizer() if keep_special_tokens else None
+    captured = streamer.token_ids if streamer is not None else None
+    return _extract_reply_text(
+        res,
+        tokenizer=tok,
+        prompt=prompt,
+        keep_special_tokens=keep_special_tokens,
+        captured_ids=captured,
+    )
 
 
-def run_inference(target_pipe, prompt: str, config: ov_genai.GenerationConfig) -> str:
+def run_inference(
+    target_pipe,
+    prompt: str,
+    config: ov_genai.GenerationConfig,
+    keep_special_tokens: bool = False,
+) -> str:
     """Serialized execution with NPU Uptime Guard auto-recovery."""
     global pipe, loaded_model_path, effective_max_prompt_len
     with npu_infer_lock:
         try:
-            return _invoke_generate(target_pipe, prompt, config)
+            return _invoke_generate(target_pipe, prompt, config, keep_special_tokens=keep_special_tokens)
         except RuntimeError as e:
             err_str = str(e)
             if any(k in err_str for k in ("DEVICE_LOST", "ZE_RESULT_ERROR", "infer_request", "RuntimeError")):
@@ -533,7 +688,7 @@ def run_inference(target_pipe, prompt: str, config: ov_genai.GenerationConfig) -
                     pipe = _build_pipeline(target_model, "NPU", MAX_PROMPT_LEN=MAX_PROMPT_LEN)
                     effective_max_prompt_len = MAX_PROMPT_LEN
                     print("[NPU Uptime Guard] Pipeline recovered successfully. Retrying generation...")
-                    return _invoke_generate(pipe, prompt, config)
+                    return _invoke_generate(pipe, prompt, config, keep_special_tokens=keep_special_tokens)
                 except Exception as rec_err:
                     print(f"[NPU Uptime Guard] Recovery retry failed: {rec_err}")
                     raise e
@@ -702,11 +857,22 @@ async def chat(payload: ChatRequest):
         prefill = str(opts["prefill_opener"]).strip()
 
     is_cot_request = bool(payload.is_cot or (opts and opts.get("is_cot")))
+    active_tools = payload.tools if (is_vlm_pipeline and payload.tools) else None
+    has_tools = bool(active_tools)
+    enable_thinking = bool(is_vlm_pipeline and (is_cot_request or (opts and opts.get("enable_thinking"))))
+    keep_special = bool(enable_thinking or has_tools or (opts and opts.get("keep_special_tokens")))
+    if has_tools:
+        config.stop_strings = set(config.stop_strings) | {"<|tool_response>"}
     conv_mode = _should_use_conversational_mode(payload.messages, opts, is_cot_request)
     max_allowed_prompt = MAX_PROMPT_LEN - config.max_new_tokens - 64
 
     messages = [dict(m) for m in payload.messages]
-    prompt = _format_messages(messages, conversational_mode=conv_mode)
+    prompt = _format_messages(
+        messages,
+        conversational_mode=conv_mode,
+        enable_thinking=enable_thinking,
+        tools=active_tools,
+    )
     if prefill:
         prompt = prompt + f"{prefill} "
     tok_est = estimate_tokens(prompt)
@@ -717,13 +883,21 @@ async def chat(payload: ChatRequest):
         print(f"[prompt_guard] Prompt tokens ({tok_est}) > max allowed ({max_allowed_prompt}). Pruning history...")
         while tok_est > max_allowed_prompt and len(messages) > 2:
             drop_idx = next(
-                (i for i in range(1, len(messages) - 1) if messages[i].get("role") != "system"),
+                (
+                    i for i in range(1, len(messages) - 1)
+                    if messages[i].get("role") in ("user", "assistant") and not messages[i].get("tool_calls")
+                ),
                 None,
             )
             if drop_idx is None:
                 break
             messages.pop(drop_idx)
-            prompt = _format_messages(messages, conversational_mode=conv_mode)
+            prompt = _format_messages(
+                messages,
+                conversational_mode=conv_mode,
+                enable_thinking=enable_thinking,
+                tools=active_tools,
+            )
             if prefill:
                 prompt = prompt + f"{prefill} "
             tok_est = estimate_tokens(prompt)
@@ -731,18 +905,36 @@ async def chat(payload: ChatRequest):
                 tok_est = len(prompt) // 3
         print(f"[prompt_guard] Pruned prompt to {tok_est} tokens across {len(messages)} turns.")
 
-    if tok_est > max_allowed_prompt and messages:
+    if tok_est > max_allowed_prompt and messages and messages[-1].get("role") == "user":
         excess_chars = (tok_est - max_allowed_prompt) * 4 + 128
-        if len(messages[-1].get("content", "")) > excess_chars:
-            messages[-1]["content"] = messages[-1]["content"][:-excess_chars] + " [truncated]"
-            prompt = _format_messages(messages, conversational_mode=conv_mode)
+        if len(str(messages[-1].get("content", ""))) > excess_chars:
+            messages[-1]["content"] = str(messages[-1]["content"])[:-excess_chars] + " [truncated]"
+            prompt = _format_messages(
+                messages,
+                conversational_mode=conv_mode,
+                enable_thinking=enable_thinking,
+                tools=active_tools,
+            )
             if prefill:
                 prompt = prompt + f"{prefill} "
 
+    # Guarantee <|think|> is present in the system turn whenever enable_thinking=True
+    if is_vlm_pipeline and enable_thinking and "<|think|>" not in prompt:
+        if "<|turn>system\n" in prompt:
+            prompt = prompt.replace("<|turn>system\n", "<|turn>system\n<|think|>\n", 1)
+
+    # On CoT requests, open Bolt-E4B's native <|channel>thought\n channel directly
+    # so short turns never skip thinking; normal non-CoT chat stays untouched.
     cot_prefixed = False
+    native_thought_prefixed = False
     if is_cot_request and not prefill:
-        prompt = prompt + "<reasoning>\n"
-        cot_prefixed = True
+        if is_vlm_pipeline:
+            if not prompt.endswith("<|channel>thought\n"):
+                prompt = prompt + "<|channel>thought\n"
+                native_thought_prefixed = True
+        else:
+            prompt = prompt + "<reasoning>\n"
+            cot_prefixed = True
 
     target_pipe = pipe
     target_device = "NPU"
@@ -763,8 +955,17 @@ async def chat(payload: ChatRequest):
     async with target_lock:
         loop = asyncio.get_event_loop()
         try:
-            reply = await loop.run_in_executor(None, run_inference, target_pipe, prompt, config)
-            if cot_prefixed:
+            reply = await loop.run_in_executor(None, run_inference, target_pipe, prompt, config, keep_special)
+            if keep_special:
+                for cut in ("<|tool_response>", "<turn|>", "<eos>"):
+                    if cut in reply:
+                        reply = reply.split(cut, 1)[0]
+                for tag in ("<|turn>model", "<|turn>", "<bos>", "<pad>"):
+                    reply = reply.replace(tag, "")
+                reply = reply.strip()
+                if native_thought_prefixed and not reply.startswith("<|channel>"):
+                    reply = "<|channel>thought\n" + reply
+            elif cot_prefixed:
                 for tag in ("<turn|>", "<|turn>", "<eos>", "<bos>"):
                     reply = reply.replace(tag, "")
                 reply = reply.strip()

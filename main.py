@@ -67,6 +67,10 @@ from time_utils import (
     is_new_session, resolve_relative_dates_for_storage, format_memory_dates_for_retrieval
 )
 from context_gate import decide_context_scope, slice_present_conversation
+from tools_runtime import (
+    ENABLE_NATIVE_TOOLS, MAX_TOOL_ROUNDS, BOTBOT_TOOL_DECLARATIONS,
+    parse_gemma4_output, execute_tool_call,
+)
 
 ENABLE_TIME_NOTE = os.environ.get("ENABLE_TIME_NOTE", "1").lower() in ("1", "true", "yes")
 USE_FEW_SHOT_IN_PROMPT = os.environ.get("USE_FEW_SHOT_IN_PROMPT", "0").lower() in ("1", "true", "yes")
@@ -350,7 +354,9 @@ def scrub_reply(text: str, session_id: str = "", mode: str = "", is_crisis: bool
     # 1. Strip raw model control tags: <think>...</think>, <|im_end|>, <|endoftext|>, <|im_start|>
     text = re.sub(r'(?s)<think>.*?</think>', '', text)
     text = re.sub(r'(?s)<\|thought>.*?<thought\|>', '', text)
-    text = re.sub(r'<\|im_end\|>|<\|endoftext\|>|<\|im_start\|>|<turn\|>|<\|turn>|<eos>|<bos>|</?(?:reasoning|reply)>', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'<\|channel>\s*thought.*?<channel\|>', '', text, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r'<\|tool_call>.*?<tool_call\|>', '', text, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r'<\|im_end\|>|<\|endoftext\|>|<\|im_start\|>|<turn\|>|<\|turn>|<eos>|<bos>|</?(?:reasoning|reply)>|<\|?/?(?:channel|tool_call|tool_response)\|?>', '', text, flags=re.IGNORECASE)
 
     # 1b. Strip accidental timestamp/time-note/plan leaks
     text = re.sub(r'(?i)\s*\[now:[^\]]*\]', '', text)
@@ -652,7 +658,13 @@ def create_background_task(coro) -> asyncio.Task:
     return task
 
 
-async def _call_npu_once(messages: list, num_predict: int = 256, is_cot: bool = False, options: Optional[dict] = None) -> str:
+async def _call_npu_once(
+    messages: list,
+    num_predict: int = 256,
+    is_cot: bool = False,
+    options: Optional[dict] = None,
+    tools: Optional[list] = None,
+) -> str:
     global _last_npu_release
     opts = {
         "num_predict": num_predict,
@@ -668,6 +680,16 @@ async def _call_npu_once(messages: list, num_predict: int = 256, is_cot: bool = 
 
     effective_num_predict = opts.get("num_predict", num_predict)
     timeout_s = 240 if effective_num_predict <= 320 else 900
+    req_body: Dict[str, Any] = {
+        "model": MODEL_NAME,
+        "messages": messages,
+        "stream": False,
+        "is_cot": is_cot,
+        "options": opts,
+    }
+    if tools:
+        req_body["tools"] = tools
+
     try:
         async with npu_lock:
             try:
@@ -678,15 +700,7 @@ async def _call_npu_once(messages: list, num_predict: int = 256, is_cot: bool = 
                         print(f"[npu_throttle] cooling down {remaining:.1f}s before next call")
                         await asyncio.sleep(remaining)
                 async with httpx.AsyncClient(timeout=timeout_s) as client:
-                    response = await client.post(
-                        NPU_SERVER_URL,
-                        json={
-                            "model": MODEL_NAME,
-                            "messages": messages,
-                            "stream": False,
-                            "options": opts,
-                        }
-                    )
+                    response = await client.post(NPU_SERVER_URL, json=req_body)
                     response.raise_for_status()
                     data = response.json()
                     return data["message"]["content"]
@@ -698,6 +712,71 @@ async def _call_npu_once(messages: list, num_predict: int = 256, is_cot: bool = 
             status_code=503,
             detail="The model backend is temporarily unavailable or overloaded. Please try again in a moment."
         )
+
+
+async def _run_model_with_tools(
+    messages: list,
+    session_id: str,
+    is_guest: bool = False,
+    num_predict: int = 256,
+    is_cot: bool = False,
+    options: Optional[dict] = None,
+) -> Tuple[str, List[str]]:
+    """
+    Runs Bolt-E4B with native tool calling when enabled (non-guest).
+    Normal chat with no tool calls finishes in 1 NPU pass.
+    Returns (raw_or_final_output, tool_trace_lines).
+    """
+    use_tools = ENABLE_NATIVE_TOOLS and (not is_guest)
+    if not use_tools:
+        raw = await _call_npu_once(messages, num_predict=num_predict, is_cot=is_cot, options=options)
+        return raw, []
+
+    working_msgs = [dict(m) for m in messages]
+    collected_thoughts: List[str] = []
+    tool_trace: List[str] = []
+
+    for round_idx in range(MAX_TOOL_ROUNDS + 1):
+        pass_tools = BOTBOT_TOOL_DECLARATIONS if round_idx < MAX_TOOL_ROUNDS else None
+        raw = await _call_npu_once(
+            working_msgs,
+            num_predict=num_predict,
+            is_cot=is_cot,
+            options=options,
+            tools=pass_tools,
+        )
+        thought, tool_calls, clean_reply = parse_gemma4_output(raw)
+        if thought:
+            collected_thoughts.append(thought)
+
+        if not tool_calls or round_idx >= MAX_TOOL_ROUNDS:
+            if is_cot:
+                all_notes = list(collected_thoughts)
+                if tool_trace:
+                    all_notes.append("[Tools used]\n" + "\n".join(tool_trace))
+                if all_notes:
+                    return "<|channel>thought\n" + "\n\n".join(all_notes) + f"<channel|>{clean_reply}", tool_trace
+                return raw, tool_trace
+            return clean_reply, tool_trace
+
+        # Execute each requested tool and feed responses back in Gemma 4 multi-turn format
+        formatted_calls = [
+            {"type": "function", "function": {"name": tc["name"], "arguments": tc["arguments"]}}
+            for tc in tool_calls
+        ]
+        working_msgs.append({"role": "assistant", "content": "", "tool_calls": formatted_calls})
+
+        for tc in tool_calls:
+            fn_name = tc["name"]
+            fn_args = tc["arguments"]
+            result_str = await asyncio.to_thread(
+                execute_tool_call, fn_name, fn_args, session_id=session_id, is_guest=is_guest
+            )
+            debug_log(f"[tools] round={round_idx + 1} call={fn_name}({fn_args}) -> {len(result_str)} chars")
+            tool_trace.append(f"- {fn_name}({fn_args}) -> {len(result_str)} chars")
+            working_msgs.append({"role": "tool", "name": fn_name, "content": result_str})
+
+    return "", tool_trace
 
 
 active_connections: Dict[str, WebSocket] = {}
@@ -2175,7 +2254,9 @@ async def generate_reply(session_id: str, prompt_message: str, history_message: 
     ]
     profile.pop("prefill_opener", None)
 
-    raw_reply = await _call_npu_once(prep["messages"], options=profile)
+    raw_reply, _tool_trace = await _run_model_with_tools(
+        prep["messages"], session_id=session_id, is_guest=is_guest, options=profile
+    )
     bot_reply = await asyncio.to_thread(
         scrub_reply, raw_reply, session_id=session_id, mode=mode, is_crisis=is_crisis, prompt_message=prompt_message
     )
@@ -2504,7 +2585,25 @@ def _parse_cot_output(raw: str):
     unambiguous (nothing follows it), and <reasoning> is verified closed
     first, so nothing can leak into it. Any text AFTER a properly closed
     </reply>, or missing <reply>, is still a hard failure."""
-    # Allow <think>...</think> to map cleanly to <reasoning>...</reasoning>
+    # Native Gemma 4 / Bolt-E4B thinking channel: <|channel>thought ... <channel|>reply
+    m_ch = re.search(r"<\|channel>\s*thought\s*(.*?)<channel\|>(.*)", raw, flags=re.DOTALL | re.IGNORECASE)
+    if m_ch:
+        thought_text = m_ch.group(1).strip()
+        reply_text = re.sub(
+            r"<\|?/?(?:channel|turn|eos|bos|pad)\|?>|</?(?:reasoning|reply)>",
+            "",
+            m_ch.group(2),
+            flags=re.IGNORECASE,
+        ).strip()
+        if reply_text:
+            return (thought_text or "(empty native thought block)"), reply_text
+        return None, "native thought block closed with empty reply"
+
+    # Truncated native thought block (ran out of tokens before <channel|>)
+    if "<|channel>" in raw and "<channel|>" not in raw:
+        return None, "native <|channel>thought block truncated before <channel|>"
+
+    # Allow <think>...</think> or <|thought>...<thought|> to map cleanly
     if "<think>" in raw and "<reasoning>" not in raw:
         raw = raw.replace("<think>", "<reasoning>", 1).replace("</think>", "</reasoning>", 1)
     if "<|thought>" in raw and "<reasoning>" not in raw:
@@ -2513,6 +2612,15 @@ def _parse_cot_output(raw: str):
     r_open = raw.find("<reasoning>")
     r_close = raw.find("</reasoning>")
     if r_open == -1 or r_close == -1 or r_close < r_open:
+        # Native enable_thinking=True allows Bolt-E4B to skip thinking on simple turns
+        clean_direct = re.sub(
+            r"<\|?/?(?:channel|turn|eos|bos|pad)\|?>|</?(?:reasoning|reply)>",
+            "",
+            raw,
+            flags=re.IGNORECASE,
+        ).strip()
+        if clean_direct:
+            return "(model emitted no native <|channel>thought block on this turn)", clean_direct
         return None, "missing or malformed <reasoning> block"
     if raw[:r_open].strip():
         return None, "unexpected text before <reasoning>"
@@ -2592,20 +2700,20 @@ async def chat_cot(payload: CotRequest, request: Request,
     if not payload.replay:
         record_user_activity(session_id)
 
-    # User-turn placement is required for Bolt-E4B to close </reasoning> and emit <reply>
-    if prep["messages"] and prep["messages"][-1]["role"] == "user":
-        prep["messages"][-1]["content"] += "\n\n" + COT_INSTRUCTION
-
+    # Native Bolt-E4B thinking + native tool calling (no fake <reasoning> prompt hack)
     t0 = time.time()
-    raw = await _call_npu_once(
+    raw, _cot_tools = await _run_model_with_tools(
         prep["messages"],
-        num_predict=COT_NUM_PREDICT,
+        session_id=session_id,
+        is_guest=False,
+        num_predict=max(COT_NUM_PREDICT, 512),
         is_cot=True,
         options={
-            "temperature": 0.50,
+            "enable_thinking": True,
+            "temperature": 0.60,
             "top_p": 0.90,
-            "repeat_penalty": 1.10,
-            "repetition_penalty": 1.10,
+            "repeat_penalty": 1.08,
+            "repetition_penalty": 1.08,
             "no_repeat_ngram_size": 3,
         },
     )
