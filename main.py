@@ -2559,7 +2559,7 @@ async def debug_trigger_followup(key_info: dict = Depends(verify_api_key)):
 # no sufficiency-log record.
 COT_TRIGGER_HEADER = "X-CoT-Activate"
 COT_TRIGGER_VALUE = "diagnostic-replay"
-COT_NUM_PREDICT = 320
+COT_NUM_PREDICT = 896
 COT_NOTE = ("model's self-reported reasoning — NOT verified to reflect its "
             "actual internal process; diagnostic signal only")
 # Format rules live in the SYSTEM position (appended post-trim in chat_cot),
@@ -2710,11 +2710,10 @@ async def chat_cot(payload: CotRequest, request: Request,
         is_cot=True,
         options={
             "enable_thinking": True,
-            "temperature": 0.60,
+            "temperature": 0.50,
             "top_p": 0.90,
-            "repeat_penalty": 1.08,
-            "repetition_penalty": 1.08,
-            "no_repeat_ngram_size": 3,
+            "repeat_penalty": 1.05,
+            "repetition_penalty": 1.05,
         },
     )
     duration_s = round(time.time() - t0, 1)

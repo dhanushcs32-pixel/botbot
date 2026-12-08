@@ -132,15 +132,20 @@ def _run_blip_fallback(pil_image: Image.Image) -> str:
     except ImportError:
         pass
     print("[vision] Mirage unsupported image — falling back to lazy-loaded BLIP")
-    if _blip_model is None:
-        from transformers import BlipProcessor, BlipForConditionalGeneration
-        _blip_processor = BlipProcessor.from_pretrained("Salesforce/blip-image-captioning-base")
-        _blip_model = BlipForConditionalGeneration.from_pretrained("Salesforce/blip-image-captioning-base")
-    
-    inputs = _blip_processor(pil_image, return_tensors="pt")
-    output_ids = _blip_model.generate(**inputs, max_new_tokens=50)
-    caption = _blip_processor.decode(output_ids[0], skip_special_tokens=True).strip()
-    return caption
+    try:
+        if _blip_model is None:
+            from transformers import BlipProcessor, BlipForConditionalGeneration
+            _blip_processor = BlipProcessor.from_pretrained("Salesforce/blip-image-captioning-base")
+            _blip_model = BlipForConditionalGeneration.from_pretrained("Salesforce/blip-image-captioning-base")
+
+        rgb_img = pil_image.convert("RGB") if pil_image.mode != "RGB" else pil_image
+        inputs = _blip_processor(rgb_img, return_tensors="pt")
+        output_ids = _blip_model.generate(**inputs, max_new_tokens=50)
+        caption = _blip_processor.decode(output_ids[0], skip_special_tokens=True).strip()
+        return caption
+    except Exception as blip_err:
+        print(f"[vision] BLIP fallback failed (non-fatal): {blip_err}")
+        return ""
 
 
 def extract_tag_intent(user_message: str) -> Optional[str]:
@@ -390,10 +395,28 @@ class VisionMemoryManager:
 
         except Exception as e:
             mirage_failed = True
+            print(f"[vision] Mirage failed ({e}); running BLIP/OCR fallback")
             caption = _run_blip_fallback(pil_img)
-            scene_str = caption if caption else "unspecified scene"
-            objects_str = "none"
-            text_str = "none"
+            scene_str = caption if caption else ""
+            objects_str = ""
+            text_str = ""
+
+        # Run local Tesseract OCR whenever Mirage returns empty or very short text (e.g., screenshots)
+        if not text_str or text_str == "none" or len(text_str.strip()) < 25:
+            try:
+                from media import _best_ocr, _truncate_ocr_text
+                ocr_text, ocr_conf = _best_ocr(pil_img)
+                ocr_text = (ocr_text or "").strip()
+                if ocr_text and (ocr_conf >= 30.0 or len(ocr_text) >= 12):
+                    ocr_clean = _truncate_ocr_text(ocr_text)
+                    if len(ocr_clean) > len((text_str or "").strip()):
+                        text_str = ocr_clean
+                        print(f"[vision] Tesseract OCR extracted {len(text_str)} chars (conf={ocr_conf:.1f})")
+            except Exception as ocr_err:
+                print(f"[vision] Tesseract OCR skipped/failed: {ocr_err}")
+
+        if not scene_str:
+            scene_str = "screenshot or image containing text" if text_str else "unspecified scene"
 
         # Normalize empty fields
         if not scene_str:
