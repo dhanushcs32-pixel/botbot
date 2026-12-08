@@ -60,7 +60,7 @@ def _log_free_ram(context: str) -> None:
 # --- Model & Cache selection ------------------------------------------------
 # Defaults to Nemotron-3.5-Bolt-E4B (Gemma 4 VLM IR). Override with
 # MODEL_DIR=./qwen-4b-int4-ov to switch back to Qwen 4B without editing code.
-MODEL_DIR = os.getenv("MODEL_DIR", "./bolt-e4b-int4-cw-ov")
+MODEL_DIR = os.getenv("MODEL_DIR", "./bolt-e4b-base-int4-cw-ov")
 
 
 def _is_vlm_model_dir(model_dir: str) -> bool:
