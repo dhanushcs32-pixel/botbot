@@ -957,9 +957,12 @@ async def chat(payload: ChatRequest):
         try:
             reply = await loop.run_in_executor(None, run_inference, target_pipe, prompt, config, keep_special)
             if keep_special:
+                _pre_cut = reply
                 for cut in ("<|tool_response>", "<turn|>", "<eos>"):
                     if cut in reply:
                         reply = reply.split(cut, 1)[0]
+                if len(_pre_cut) - len(reply) > 25:
+                    print(f"[native_tail_cut] stripped {len(_pre_cut) - len(reply)} chars tail={_pre_cut[len(reply):][:180]!r}")
                 for tag in ("<|turn>model", "<|turn>", "<bos>", "<pad>"):
                     reply = reply.replace(tag, "")
                 reply = reply.strip()

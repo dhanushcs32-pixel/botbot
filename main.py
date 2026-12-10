@@ -749,6 +749,13 @@ async def _run_model_with_tools(
         if thought:
             collected_thoughts.append(thought)
 
+        if (not tool_calls) and (not clean_reply.strip()) and thought and round_idx < MAX_TOOL_ROUNDS:
+            from tools_runtime import infer_tool_from_thought
+            inferred = infer_tool_from_thought(thought, working_msgs)
+            if inferred:
+                debug_log(f"[tools] recovered unemitted tool call from CoT thought: {inferred}")
+                tool_calls = [inferred]
+
         if not tool_calls or round_idx >= MAX_TOOL_ROUNDS:
             if is_cot:
                 all_notes = list(collected_thoughts)
@@ -768,7 +775,15 @@ async def _run_model_with_tools(
 
         for tc in tool_calls:
             fn_name = tc["name"]
-            fn_args = tc["arguments"]
+            fn_args = dict(tc["arguments"] or {})
+            if fn_name == "recall_past_sessions" and not str(fn_args.get("query") or "").strip():
+                recent_u = [
+                    str(m.get("content") or "").strip()
+                    for m in working_msgs
+                    if m.get("role") == "user" and str(m.get("content") or "").strip()
+                ][-2:]
+                if recent_u:
+                    fn_args["query"] = " ".join(recent_u)
             result_str = await asyncio.to_thread(
                 execute_tool_call, fn_name, fn_args, session_id=session_id, is_guest=is_guest
             )
